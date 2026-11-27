@@ -3,6 +3,7 @@ package r3.graffiti
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import r3.content.BinaryContent
 import r3.content.Content
 import r3.org.json.JSONObject
 import r3.pack.BinaryPack
@@ -10,6 +11,7 @@ import r3.pack.PackMap
 import r3.pke.EncryptedMetaKey
 import r3.pke.name
 import r3.source.BinarySource
+import r3.source.FileSink
 import r3.source.readString
 import java.io.File
 
@@ -582,6 +584,93 @@ class GraffitiAPITest {
 			}
 			assertEquals(50_000, slicedRead.size)
 			assertArrayEquals(largeData.copyOfRange(100_000, 150_000), slicedRead)
+		} finally {
+			clientP2P.shutdown()
+			hostP2P.shutdown()
+		}
+	}
+
+	@Test
+	fun testPortalWithSingleBinaryPack(@TempDir tempDir: File) {
+		val hostDir = File(tempDir, "host").also { it.mkdirs() }
+		val clientDir = File(tempDir, "client").also { it.mkdirs() }
+
+		val hostP2P = GraffitiP2P(hostDir)
+		val clientP2P = GraffitiP2P(clientDir)
+
+		try {
+			hostP2P.startTCPServer(0)
+			val port = hostP2P.serverPort!!
+			val clientNode = clientP2P.getTCPNode(java.net.InetSocketAddress("127.0.0.1", port))
+
+			// 1. Single non-encrypted BinaryPack in portalDir (with a hidden file alongside it)
+			val largeData = ByteArray(150_000) { i -> (i % 251).toByte() }
+			val packFile = File(hostP2P.portalDir, "portal.pack")
+			BinaryPack.create(
+				listOf(
+					BinaryContent("<html><body>Pack Portal</body></html>".toByteArray(), "index.html", "html"),
+					BinaryContent(largeData, "media/video/clip.mp4", "mp4")
+				),
+				FileSink(packFile)
+			)
+			File(hostP2P.portalDir, ".hidden_file").writeText("ignored")
+
+			val selfPortalPack = hostP2P.createPortalPack(null)
+			val remotePortalPack = clientP2P.createPortalPack(clientNode)
+
+			for (pack in listOf(selfPortalPack, remotePortalPack)) {
+				val items = pack.toList().associateBy { it.path }
+				assertEquals(2, items.size)
+				assertTrue(items.containsKey("index.html"))
+				assertTrue(items.containsKey("media/video/clip.mp4"))
+				assertFalse(items.containsKey("portal.pack"))
+				assertFalse(items.containsKey(".hidden_file"))
+
+				assertEquals("<html><body>Pack Portal</body></html>", items["index.html"]!!.readString())
+				val clip = items["media/video/clip.mp4"]!!
+				assertEquals(150_000L, clip.length)
+				assertArrayEquals(largeData, clip.createInputStream().use { it.readBytes() })
+
+				val seekOffset = 100_000L
+				val sliced = clip.createInputStream().use { stream ->
+					assertEquals(seekOffset, stream.skip(seekOffset))
+					stream.readBytes()
+				}
+				assertEquals(50_000, sliced.size)
+				assertArrayEquals(largeData.copyOfRange(100_000, 150_000), sliced)
+			}
+
+			// 2. Replacing the .pack invalidates cache and serves updated contents
+			BinaryPack.create(
+				listOf(BinaryContent("updated content".toByteArray(), "notes.txt", "txt")),
+				FileSink(packFile)
+			)
+			val updatedItems = remotePortalPack.toList().associateBy { it.path }
+			assertEquals(1, updatedItems.size)
+			assertEquals("updated content", updatedItems["notes.txt"]?.readString())
+
+			// 3. Adding a second non-hidden file switches back to normal directory mode
+			val extraFile = File(hostP2P.portalDir, "extra.txt").apply { writeText("extra") }
+			val dirItems = remotePortalPack.toList().associateBy { it.path }
+			assertEquals(2, dirItems.size)
+			assertTrue(dirItems.containsKey("portal.pack"))
+			assertTrue(dirItems.containsKey("extra.txt"))
+
+			// 4. Non-eligible single files (.epack and non-R3PK .pack) are served as regular files
+			packFile.delete()
+			extraFile.delete()
+
+			val epackFile = File(hostP2P.portalDir, "secret.epack").apply { writeText("encrypted-bytes") }
+			val epackItems = remotePortalPack.toList().associateBy { it.path }
+			assertEquals(listOf("secret.epack"), epackItems.keys.toList())
+			assertEquals("encrypted-bytes", epackItems["secret.epack"]?.readString())
+			epackFile.delete()
+
+			val invalidPackFile = File(hostP2P.portalDir, "broken.pack").apply { writeText("not a pack") }
+			val invalidItems = remotePortalPack.toList().associateBy { it.path }
+			assertEquals(listOf("broken.pack"), invalidItems.keys.toList())
+			assertEquals("not a pack", invalidItems["broken.pack"]?.readString())
+			invalidPackFile.delete()
 		} finally {
 			clientP2P.shutdown()
 			hostP2P.shutdown()
