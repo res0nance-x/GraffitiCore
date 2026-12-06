@@ -4,9 +4,11 @@ import r3.content.Content
 import r3.content.ContentMeta
 import r3.content.FileContent
 import r3.encryption.EncryptedContinuousOutputStream
+import r3.encryption.constantTimeEquals
+import r3.encryption.deriveSubPassword
+import r3.encryption.hkdfSha256
 import r3.hash.hash256
 import r3.io.*
-import r3.key.hash256
 import r3.math.EncryptedSequence
 import r3.net.discover.*
 import r3.net.tcp.BridgeTCPNode
@@ -16,6 +18,7 @@ import r3.net.tcp.TCPFileStream
 import r3.net.tcp.TCPNode
 import r3.net.tcp.TCPPack
 import r3.net.tcp.TCPServer
+import r3.net.tcp.TransportCipher
 import r3.pack.BinaryPack
 import r3.pack.DirPack
 import r3.pke.*
@@ -29,9 +32,12 @@ import r3.thread.async
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.File
+import java.math.BigInteger
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
@@ -76,7 +82,8 @@ B:      Verifies / requests peer if needed, then issues ContentRequestMessage
 class GraffitiP2P(
 	val graffitiDir: File,
 	relayEnabledAtStartup: Boolean = false,
-	bridgeEnabledAtStartup: Boolean = false
+	bridgeEnabledAtStartup: Boolean = false,
+	val storageCrypto: IdentityStorageCrypto = PlaintextIdentityStorageCrypto
 ) {
 	val peerDir = File(graffitiDir, "peer").also { it.mkdirs() }
 	val identityDir = File(graffitiDir, "identity").also { it.mkdirs() }
@@ -288,17 +295,18 @@ class GraffitiP2P(
 		cleanTempFiles(maxAgeMs = 0L)
 		val serverIdenFile = File(graffitiDir, "serverIdentity")
 		serverIdentity = if (serverIdenFile.exists()) {
-			serverIdenFile.toDataInputStream().use { Identity.read(it) }
+			storageCrypto.decrypt(serverIdenFile.readBytes()).toDataInputStream().use { Identity.read(it) }
 				.also { log("Loaded server identity: ${it.key.name}") }
 		} else {
 			Identity().also { iden ->
-				serverIdenFile.writeBytes(iden.serialize())
+				serverIdenFile.writeBytes(storageCrypto.encrypt(iden.serialize()))
 				log("Created new server identity: ${iden.key.name}")
 			}
 		}
 		identityDir.listFiles { f -> f.isFile }?.forEach { file ->
-			runCatching { file.readBytes().toDataInputStream().use { Identity.read(it) } }
-				.getOrNull()?.let { identityCache[it.key] = it }
+			runCatching {
+				storageCrypto.decrypt(file.readBytes()).toDataInputStream().use { Identity.read(it) }
+			}.getOrNull()?.let { identityCache[it.key] = it }
 		}
 		peerDir.listFiles { f -> f.isFile }?.forEach { file ->
 			runCatching { file.readBytes().toDataInputStream().use { Peer.read(it) } }
@@ -338,6 +346,14 @@ class GraffitiP2P(
 		contentHandler@{ node: TCPNode, rawHead: ByteArray, file: File? ->
 			try {
 				val type = StringWritable.read(rawHead.toDataInputStream()).str
+				if (type != ChallengeMessage.type &&
+					type != ChallengeResponseMessage.type &&
+					!nodePeerMap.containsKey(node)
+				) {
+					logNodeError(node, "Rejected unauthenticated message type: $type")
+					node.close()
+					return@contentHandler
+				}
 				when (type) {
 					QueryMessage.type -> handleQueryMessage(node, rawHead)
 					QueryResponseMessage.type -> handleQueryResponseMessage(node, rawHead, file)
@@ -655,11 +671,24 @@ class GraffitiP2P(
 			try {
 				val hashOk = verifier.finish()
 				val sigOk = eMeta.verify(peer)
-				if (hashOk && sigOk) {
-					true
-				} else {
+				if (!hashOk || !sigOk) {
 					logNodeError(node, "Streaming inline verification failed for ${eMeta.key.name}: hashOk=$hashOk, sigOk=$sigOk")
 					false
+				} else if (identity != null) {
+					try {
+						val (meta, _) = eMeta.decrypt(identity)
+						if (file.length() != meta.length) {
+							logNodeError(node, "File length mismatch for ${eMeta.key.name}: expected=${meta.length}, actual=${file.length()}")
+							false
+						} else {
+							true
+						}
+					} catch (e: Throwable) {
+						logNodeError(node, "Decryption/auth verification failed for ${eMeta.key.name}: ${e.message}")
+						false
+					}
+				} else {
+					true
 				}
 			} finally {
 				verifier.close()
@@ -667,12 +696,11 @@ class GraffitiP2P(
 		} else if (identity != null) {
 			eMeta.verify(peer, FileSource(file), identity)
 		} else {
-			eMeta.verify(peer)
+			eMeta.verifyCiphertext(peer, FileSource(file))
 		}
 		if (!valid) {
-			val corruptFile = File(tmpDir, "${eMeta.key}.corrupt")
-			file.renameTo(corruptFile)
-			logNodeError(node, "Invalid content: signature or hash mismatch for ${eMeta.key.name} (file size ${if (corruptFile.exists()) corruptFile.length() else file.length()} bytes)")
+			file.delete()
+			logNodeError(node, "Invalid content: signature or hash mismatch for ${eMeta.key.name}")
 			if (activeDownloadAttempts[eMeta.key]?.currentNode == node) {
 				tryNextNodeForDownload(eMeta.key)
 			}
@@ -709,26 +737,87 @@ class GraffitiP2P(
 	}
 
 	private fun handleChallengeMessage(node: TCPNode, rawHead: ByteArray) {
+		if (nodePeerMap.containsKey(node)) {
+			logNodeError(node, "Ignoring duplicate challenge on already-authenticated connection")
+			node.close()
+			return
+		}
 		val msg = ChallengeMessage.read(rawHead.toDataInputStream())
 		try {
+			val state = getOrCreateHandshakeState(node)
+			if (state.peerEphPublic != null) {
+				logNodeError(node, "Duplicate challenge received during handshake")
+				node.close()
+				return
+			}
+			if (msg.ephemeralDhPublic == state.ourEphPublic) {
+				logNodeError(node, "Reflected ephemeral DH key rejected")
+				node.close()
+				return
+			}
+			val sharedSecret = msg.ephemeralDhPublic.modPow(state.ourEphSecret, prime)
+			val ourPubBytes = state.ourEphPublic.toFixedUnsignedBytes()
+			val peerPubBytes = msg.ephemeralDhPublic.toFixedUnsignedBytes()
+			val cmp = state.ourEphPublic.compareTo(msg.ephemeralDhPublic)
+			val salt = if (cmp < 0) {
+				state.ourNonce + msg.nonce + ourPubBytes + peerPubBytes
+			} else {
+				msg.nonce + state.ourNonce + peerPubBytes + ourPubBytes
+			}
+			val sendInfo = if (cmp < 0) "graffiti-v2-tx-low-to-high" else "graffiti-v2-tx-high-to-low"
+			val recvInfo = if (cmp < 0) "graffiti-v2-tx-high-to-low" else "graffiti-v2-tx-low-to-high"
+			val sharedBytes = sharedSecret.toFixedUnsignedBytes()
+			val sendKey = hkdfSha256(sharedBytes, salt, sendInfo.toByteArray(Charsets.UTF_8), 32)
+			val recvKey = hkdfSha256(sharedBytes, salt, recvInfo.toByteArray(Charsets.UTF_8), 32)
+
+			state.peerNonce = msg.nonce
+			state.peerEphPublic = msg.ephemeralDhPublic
+			state.recvKey = recvKey
+
 			val isVirtual = node is BridgeTCPNode
-			node.send(
+			val isRelay = if (isVirtual) false else relayEnabled
+			val isBridge = if (isVirtual) false else bridgeEnabled
+			val transcript = ChallengeResponseMessage.buildHandshakeTranscript(
+				peerNonce = msg.nonce,
+				peerEphemeralPub = msg.ephemeralDhPublic,
+				signerEphemeralPub = state.ourEphPublic,
+				isRelay = isRelay,
+				isBridge = isBridge
+			)
+			node.sendHandshakeResponseAndEnableTx(
 				ChallengeResponseMessage(
 					serverIdentity.asPeer(),
-					serverIdentity.sign(msg.nonce),
-					isRelay = if (isVirtual) false else relayEnabled,
-					isBridge = if (isVirtual) false else bridgeEnabled
-				).serialize()
+					serverIdentity.sign(transcript),
+					isRelay = isRelay,
+					isBridge = isBridge
+				).serialize(),
+				TransportCipher(sendKey)
 			)
 		} catch (e: Exception) {
 			logNodeError(node, "Challenge response failed: ${e.message}")
+			node.close()
 		}
 	}
 
 	private fun handleChallengeResponseMessage(node: TCPNode, rawHead: ByteArray) {
+		if (nodePeerMap.containsKey(node)) {
+			logNodeError(node, "Ignoring duplicate challenge response on authenticated connection")
+			node.close()
+			return
+		}
 		val msg = ChallengeResponseMessage.read(rawHead.toDataInputStream())
-		val ourNonce = nodeChallengeMap.remove(node)
-		if (ourNonce != null && msg.isValidFor(ourNonce)) {
+		val state = nodeHandshakeMap.remove(node)
+		val peerEphPub = state?.peerEphPublic
+		val recvKey = state?.recvKey
+		if (state != null && peerEphPub != null && recvKey != null &&
+			msg.isValidFor(state.ourNonce, state.ourEphPublic, peerEphPub)
+		) {
+			if (node is BridgeTCPNode && !constantTimeEquals(msg.peer.key.arr, node.remotePeerKeyBytes)) {
+				logNodeError(node, "Bridge peer key mismatch during end-to-end handshake")
+				node.close()
+				return
+			}
+			node.rxCipher = TransportCipher(recvKey)
 			nodePeerMap[node] = msg.peer
 			nodeRelayMap[node] = msg.isRelay
 			nodeBridgeMap[node] = msg.isBridge
@@ -774,13 +863,14 @@ class GraffitiP2P(
 		val resp = PeerResponseMessage.read(rawHead.toDataInputStream())
 		debug("Received PeerResponse from ${node.remoteAddress}: ${resp.peers.size} peer(s)")
 		resp.peers.forEach { peer ->
-			val expectedKey = PeerKey(peer.mx.toByteArray().hash256())
-			if (expectedKey != peer.key) {
-				logNodeError(node, "Rejecting spoofed peer ${peer.key.name}: hash mismatch")
+			if (!pendingPeerContent.containsKey(peer.key)) {
+				debug("Ignoring unsolicited peer ${peer.key.name} from ${node.remoteAddress}")
 				return@forEach
 			}
-			savePeer(peer, resetQueryTimes = false)
-			notifyPeerReceived(peer)
+			if (!peerCache.containsKey(peer.key)) {
+				savePeer(peer, resetQueryTimes = false)
+				notifyPeerReceived(peer)
+			}
 			val pendingMap = pendingPeerContent.remove(peer.key)
 			if (pendingMap != null) {
 				val nodeKeys = mutableMapOf<TCPNode, MutableList<EncryptedMetaKey>>()
@@ -829,12 +919,11 @@ class GraffitiP2P(
 		contentHandler = contentHandler
 	)
 
-	/** Send a challenge nonce to [node] and remember it so we can verify their response. */
+	/** Send a challenge nonce and ephemeral DH public key to [node]. */
 	internal fun sendChallenge(node: TCPNode) {
 		try {
-			val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
-			nodeChallengeMap[node] = nonce
-			node.send(ChallengeMessage(nonce).serialize())
+			val state = getOrCreateHandshakeState(node)
+			node.sendPlaintext(ChallengeMessage(state.ourNonce, state.ourEphPublic).serialize())
 		} catch (e: Exception) {
 			logNodeError(node, "sendChallenge failed: ${e.message}")
 		}
@@ -1034,13 +1123,13 @@ class GraffitiP2P(
 	}
 
 	private fun queryAllFromConnectedNodes() {
-		allNodes.filter { !it.isClosed() }.forEach { node ->
+		allNodes.filter { !it.isClosed() && nodePeerMap.containsKey(it) }.forEach { node ->
 			queryAllFromNode(node)
 		}
 	}
 
 	fun syncAllConnectedNodes() {
-		allNodes.filter { !it.isClosed() }.forEach { node ->
+		allNodes.filter { !it.isClosed() && nodePeerMap.containsKey(it) }.forEach { node ->
 			syncNode(node)
 			reconcileMissingContent(node)
 		}
@@ -1087,6 +1176,7 @@ class GraffitiP2P(
 				removeDeadNode(node)
 				return@forEach
 			}
+			if (!nodePeerMap.containsKey(node)) return@forEach
 			val query = nodeQueryMap[node]
 			val isAskingAll = query?.isAskingAllRecipients() == true
 			if (isAskingAll && isIgnoredForRelay(eMeta)) {
@@ -1131,7 +1221,7 @@ class GraffitiP2P(
 		val iden = listIdentities().firstOrNull { it.key == key } ?: return false
 		val targetFile = File(identityDir, "$key")
 		return if (persistent) {
-			targetFile.writeBytes(iden.serialize())
+			targetFile.writeBytes(storageCrypto.encrypt(iden.serialize()))
 			identityCache[key] = iden
 			true
 		} else {
@@ -1141,8 +1231,7 @@ class GraffitiP2P(
 	}
 
 	fun createIdentity(seed: String): Identity {
-		val byteSeed = seed.toByteArray().hash256()
-		val iden = Identity(byteSeed)
+		val iden = Identity(seed)
 		if (listIdentities().none { it.key == iden.key }) {
 			ephemeralIdentities.add(iden)
 		}
@@ -1189,55 +1278,71 @@ class GraffitiP2P(
 		timestamp: Long = nextMonotonicTimestamp(),
 		onProgress: ((percent: Int, status: String) -> Unit)? = null
 	): EncryptedMetaKey {
-		onProgress?.invoke(5, "Analyzing content...")
-		val contentKey = ContentKey(content.hash256())
+		onProgress?.invoke(5, "Encrypting content...")
 		val meta = ContentMeta(content)
-		val pass = Password256.createPassword()
-		val eMeta = meta.encrypt(authorIdentity, recipientPeer, contentKey, pass)
-		val contentFile = File(contentDir, eMeta.key.toString()).consistentFile()
-		onProgress?.invoke(15, "Encrypting...")
-
-		val totalBytes = content.length
-		if (totalBytes > 0 && onProgress != null) {
-			val seq = EncryptedSequence.createSequence(pass)
-			contentFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { fileOut ->
-				EncryptedContinuousOutputStream(seq, fileOut).use { encOut ->
-					content.createInputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { inp ->
-						val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
-						var bytesCopied = 0L
-						var lastReported = 15
-						while (true) {
-							val read = inp.read(buffer)
-							if (read <= 0) break
-							encOut.write(buffer, 0, read)
-							bytesCopied += read
-							val pct = 15 + ((bytesCopied * 80) / totalBytes).toInt().coerceIn(0, 80)
-							if (pct >= lastReported + 2) {
-								lastReported = pct
-								onProgress(pct, "Encrypting (${((bytesCopied * 100) / totalBytes).toInt()}%)...")
+		val masterPass = Password256.createPassword()
+		val contentPass = deriveSubPassword(masterPass, "content-stream-key")
+		val tempContentFile = File(tmpDir, "enc_${UUID.randomUUID()}.tmp")
+		val ciphertextMd = MessageDigest.getInstance("SHA-256")
+		try {
+			val totalBytes = content.length
+			val seq = EncryptedSequence.createSequence(contentPass)
+			try {
+				tempContentFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { fileOut ->
+					DigestOutputStream(fileOut, ciphertextMd).use { digestOut ->
+						EncryptedContinuousOutputStream(seq, digestOut).use { encOut ->
+							content.createInputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { inp ->
+								val buffer = ByteArray(DEFAULT_COPY_BUFFER_SIZE)
+								var bytesCopied = 0L
+								var lastReported = 5
+								while (true) {
+									val read = inp.read(buffer)
+									if (read <= 0) break
+									encOut.write(buffer, 0, read)
+									bytesCopied += read
+									if (totalBytes > 0 && onProgress != null) {
+										val pct = 5 + ((bytesCopied * 85) / totalBytes).toInt().coerceIn(0, 85)
+										if (pct >= lastReported + 2) {
+											lastReported = pct
+											onProgress(pct, "Encrypting (${((bytesCopied * 100) / totalBytes).toInt()}%)...")
+										}
+									}
+								}
 							}
 						}
 					}
 				}
+			} finally {
+				seq.close()
 			}
-		} else {
-			content.encrypt(pass, FileSink(contentFile, false))
-		}
-		onProgress?.invoke(98, "Finalizing message...")
+			onProgress?.invoke(94, "Signing metadata...")
 
-		val fileSize = contentFile.length()
-		totalContentSize.addAndGet(fileSize)
-		val ts = timestamp
-		metaCache[eMeta.key] = eMeta
-		metaTimeCache[eMeta.key] = ts
-		appendMetaIndex(eMeta, ts)
-		decryptedMetaCache[eMeta.key] = Pair(meta, pass)
-		if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
-			smallContentCache[eMeta.key] = contentFile.readBytes()
-		}
+			val contentKey = ContentKey(ciphertextMd.digest())
+			val eMeta = meta.encrypt(authorIdentity, recipientPeer, contentKey, masterPass)
+			val contentFile = File(contentDir, eMeta.key.toString()).consistentFile()
+			if (!tempContentFile.renameTo(contentFile)) {
+				tempContentFile.copyTo(contentFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
+				tempContentFile.delete()
+			}
+			onProgress?.invoke(98, "Finalizing message...")
 
-		checkAndEnforceQuota()
-		return eMeta.key
+			val fileSize = contentFile.length()
+			totalContentSize.addAndGet(fileSize)
+			val ts = timestamp
+			metaCache[eMeta.key] = eMeta
+			metaTimeCache[eMeta.key] = ts
+			appendMetaIndex(eMeta, ts)
+			decryptedMetaCache[eMeta.key] = Pair(meta, contentPass)
+			if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
+				smallContentCache[eMeta.key] = contentFile.readBytes()
+			}
+
+			checkAndEnforceQuota()
+			return eMeta.key
+		} catch (t: Throwable) {
+			tempContentFile.delete()
+			throw t
+		}
 	}
 
 	/**
@@ -1743,6 +1848,20 @@ class GraffitiP2P(
 
 	internal fun getNodePeer(node: TCPNode): Peer? = nodePeerMap[node]
 
+	internal fun waitUntilNodeAuthenticated(node: TCPNode, timeoutMs: Long = 5_000L): Boolean {
+		if (nodePeerMap.containsKey(node)) return true
+		val deadline = System.currentTimeMillis() + timeoutMs
+		while (!node.isClosed() && !nodePeerMap.containsKey(node) && System.currentTimeMillis() < deadline) {
+			try {
+				Thread.sleep(10)
+			} catch (_: InterruptedException) {
+				Thread.currentThread().interrupt()
+				break
+			}
+		}
+		return nodePeerMap.containsKey(node)
+	}
+
 	fun getNodeForPeer(peerKey: PeerKey): TCPNode? =
 		nodePeerMap.entries.firstOrNull { it.value.key == peerKey && !it.key.isClosed() }?.key
 
@@ -1878,7 +1997,7 @@ class GraffitiP2P(
 		val disconnectedPeerKey = nodePeerMap.remove(node)?.key
 		nodeRelayMap.remove(node)
 		nodeBridgeMap.remove(node)
-		nodeChallengeMap.remove(node)
+		nodeHandshakeMap.remove(node)
 		nodeQueryMap.remove(node)
 		nodesWithoutAutoSync.remove(node)
 		if (node !is BridgeTCPNode) {
@@ -2007,26 +2126,14 @@ class GraffitiP2P(
 						return TCPFileStream(partFile, append = true, deleteOnClose = false)
 					} else {
 						activeStreamVerifiers.remove(eMeta.key)?.close()
-						val identity = getIdentityByKey(eMeta.recipient)
-						val verifier = if (identity != null) {
-							try {
-								val (meta, pass) = eMeta.decrypt(identity)
-								StreamingHashVerifier(pass, eMeta.contentKey.arr, meta.length)
-							} catch (e: Exception) {
-								log("Failed to initialize StreamingHashVerifier for ${eMeta.key.name}: ${e.message}")
-								null
-							}
-						} else null
-
-						if (verifier != null) {
-							activeStreamVerifiers[eMeta.key] = verifier
-						}
+						val verifier = StreamingHashVerifier(eMeta.contentKey.arr)
+						activeStreamVerifiers[eMeta.key] = verifier
 
 						return TCPFileStream(
 							partFile,
 							append = false,
 							deleteOnClose = false,
-							onChunk = verifier?.let { v -> { chunk: ByteArray -> v.update(chunk) } }
+							onChunk = { chunk: ByteArray -> verifier.update(chunk) }
 						)
 					}
 				}
@@ -2054,8 +2161,26 @@ class GraffitiP2P(
 	internal fun getDirectNodeForPeer(peerKey: PeerKey): TCPNode? =
 		directNodes.firstOrNull { !it.isClosed() && nodePeerMap[it]?.key == peerKey }
 
-	private val nodeChallengeMap = ConcurrentHashMap<TCPNode, ByteArray>()
+	private class HandshakeState(
+		val ourNonce: ByteArray,
+		val ourEphSecret: BigInteger,
+		val ourEphPublic: BigInteger,
+		@Volatile var peerNonce: ByteArray? = null,
+		@Volatile var peerEphPublic: BigInteger? = null,
+		@Volatile var recvKey: ByteArray? = null
+	)
+
+	private val nodeHandshakeMap = ConcurrentHashMap<TCPNode, HandshakeState>()
 	private val nodeQueryMap = ConcurrentHashMap<TCPNode, QueryMessage>()
+
+	private fun getOrCreateHandshakeState(node: TCPNode): HandshakeState {
+		return nodeHandshakeMap.computeIfAbsent(node) {
+			val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
+			val ephSecret = randomDhExponent()
+			val ephPublic = generator.modPow(ephSecret, prime)
+			HandshakeState(nonce, ephSecret, ephPublic)
+		}
+	}
 
 	val serverPort: Int? get() = tcpServer?.takeIf { !it.socketServer.isClosed }?.socketServer?.localPort
 
@@ -2256,7 +2381,7 @@ class GraffitiP2P(
 		if (inFlightNodeRequests.isNotEmpty()) return false
 		if (batchPendingKeys.isNotEmpty()) return false
 		if (pendingPeerContent.isNotEmpty()) return false
-		if (nodeChallengeMap.isNotEmpty()) return false
+		if (nodeHandshakeMap.isNotEmpty()) return false
 		if (activeWatermarkSupplier?.invoke() != null) return false
 
 		val openOutbound = synchronized(connectionMap) {
@@ -2377,7 +2502,7 @@ class GraffitiP2P(
 			val pingHeader = StringWritable(PingMessage.type).serialize()
 			val outboundNodes = synchronized(connectionMap) { connectionMap.values.toList() }
 			outboundNodes.forEach { node ->
-				if (!node.isClosed()) {
+				if (!node.isClosed() && nodePeerMap.containsKey(node)) {
 					if (now - node.lastActivityMs > PING_TIMEOUT_MS) {
 						if (node.isTransferring()) {
 							debug("Outbound node ${node.remoteAddress} silent on read for ${(now - node.lastActivityMs) / 1000}s but actively transferring — sending ping probe")

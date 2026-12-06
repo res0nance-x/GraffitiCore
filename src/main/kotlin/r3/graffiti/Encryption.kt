@@ -1,27 +1,33 @@
 package r3.graffiti
 
 import r3.content.ContentMeta
+import r3.encryption.aesGcmEncrypt
+import r3.encryption.deriveSubPassword
 import r3.io.serialize
-import r3.key.Key256
 import r3.pke.*
 
 fun ContentMeta.encrypt(
 	author: Identity,
 	recipient: Peer,
 	encryptedFileHash: ContentKey,
-	pass: Password256
+	masterPass: Password256
 ): EncryptedContentMetaData {
-	val eMeta = Encrypt.encrypt(pass, this.serialize())
-	val (my, cipher) = recipient.createShared()
-	val ePass = Key256(cipher.createEncrypt().doFinal(pass.arr))
-	val sign = author.sign(recipient, encryptedFileHash, eMeta)
+	val metaKey = deriveSubPassword(masterPass, "meta-aead-key").arr
+	val metaAad = author.key.arr + recipient.key.arr + encryptedFileHash.arr
+	val eMeta = aesGcmEncrypt(metaKey, this.serialize(), aad = metaAad)
+
+	val (my, kek) = recipient.createShared()
+	val passAad = author.key.arr + recipient.key.arr + my.toFixedUnsignedBytes()
+	val ePass = aesGcmEncrypt(kek, masterPass.arr, aad = passAad)
+
+	val sign = author.signMeta(recipient, my, ePass, encryptedFileHash, eMeta)
 	return EncryptedContentMetaData(
-		eMeta,
-		PeerKey(author.key.arr), // Sender is a Peer from the receiver's perspective
-		IdentityKey(recipient.key.arr), // receiver is Identity (only identity can decrypt)
-		my,
-		ePass,
-		encryptedFileHash,
-		sign
+		eMeta = eMeta,
+		author = PeerKey(author.key.arr),
+		recipient = IdentityKey(recipient.key.arr),
+		my = my,
+		ePass = ePass,
+		contentKey = encryptedFileHash,
+		sign = sign
 	)
 }

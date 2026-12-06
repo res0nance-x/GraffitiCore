@@ -298,6 +298,7 @@ class PortalManager(
 		}
 		val remoteClient = object : TCPPackClient {
 			override fun listContent(): List<ContentMeta> {
+				if (!p2p.waitUntilNodeAuthenticated(node)) return emptyList()
 				return requestTracker.request(
 					node = node,
 					timeoutMs = 15_000L,
@@ -309,6 +310,7 @@ class PortalManager(
 			}
 
 			override fun readChunk(path: String, pos: Long, maxLength: Int): ByteArray {
+				if (!p2p.waitUntilNodeAuthenticated(node)) return ByteArray(0)
 				return requestTracker.request(
 					node = node,
 					timeoutMs = 15_000L,

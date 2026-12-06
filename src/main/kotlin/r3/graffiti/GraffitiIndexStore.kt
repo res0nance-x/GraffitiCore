@@ -2,16 +2,19 @@ package r3.graffiti
 
 import r3.content.BinaryContent
 import r3.content.Content
+import r3.encryption.constantTimeEquals
 import r3.io.DEFAULT_COPY_BUFFER_SIZE
 import r3.io.consistentFile
 import r3.io.log
 import r3.io.serialize
 import r3.io.toDataInputStream
+import r3.key.hash256
 import r3.pack.BinaryPack
 import r3.pke.EncryptedMetaKey
 import r3.pke.IdentityKey
 import r3.pke.Peer
 import r3.pke.PeerKey
+import r3.pke.name
 import r3.source.BinarySource
 import r3.source.FileSink
 import r3.source.FileSource
@@ -27,6 +30,7 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Properties
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -555,8 +559,9 @@ class GraffitiIndexStore(val graffitiDir: File) {
 				continue
 			}
 
-			var metaSaved = false
-			if (!alreadyHasMeta) {
+			var parsedMeta: EncryptedContentMetaData? = p2p.getMetaByKey(key)
+			var parsedMetaBytes: ByteArray? = null
+			if (parsedMeta == null) {
 				try {
 					val metaBytes = metaEntry.createInputStream().use { it.readBytes() }
 					val eMeta = DataInputStream(ByteArrayInputStream(metaBytes)).use { EncryptedContentMetaData.read(it) }
@@ -565,11 +570,17 @@ class GraffitiIndexStore(val graffitiDir: File) {
 						skippedMessages++
 						continue
 					}
-					val originalTime = metaEntry.lastModified.takeIf { it > 0 } ?: System.currentTimeMillis()
-					p2p.putImportedMeta(key, eMeta, originalTime, metaBytes)
-					metaSaved = true
+					val authorPeer = p2p.getPeerByKey(eMeta.author)
+						?: p2p.getIdentityByKey(IdentityKey(eMeta.author.arr))?.asPeer()
+					if (authorPeer == null || !eMeta.verify(authorPeer)) {
+						log("Rejecting portable meta $key: missing or invalid author signature for ${eMeta.author.name}")
+						skippedMessages++
+						continue
+					}
+					parsedMeta = eMeta
+					parsedMetaBytes = metaBytes
 				} catch (e: Exception) {
-					log("Failed to write portable meta for $key: ${e.message}")
+					log("Failed to read portable meta for $key: ${e.message}")
 					skippedMessages++
 					continue
 				}
@@ -577,17 +588,49 @@ class GraffitiIndexStore(val graffitiDir: File) {
 
 			var contentSaved = false
 			if (contentEntry != null && !alreadyHasContent) {
+				val tempFile = File(p2p.tmpDir, "import_${UUID.randomUUID()}.tmp")
 				try {
-					contentFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { out ->
+					tempFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { out ->
 						contentEntry.createInputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { inp ->
 							inp.copyTo(out, DEFAULT_COPY_BUFFER_SIZE)
 						}
 					}
+					val tempSource = FileSource(tempFile)
+					val hashOk = constantTimeEquals(tempSource.hash256(), parsedMeta.contentKey.arr)
+					val recipientId = p2p.getIdentityByKey(parsedMeta.recipient)
+					val decOk = if (hashOk && recipientId != null) {
+						try {
+							val (meta, _) = parsedMeta.decrypt(recipientId)
+							tempFile.length() == meta.length
+						} catch (_: Exception) {
+							false
+						}
+					} else {
+						hashOk
+					}
+					if (!hashOk || !decOk) {
+						log("Rejecting portable content for $key: hash or decryption check failed")
+						tempFile.delete()
+						skippedMessages++
+						continue
+					}
+					if (!tempFile.renameTo(contentFile)) {
+						tempFile.copyTo(contentFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
+						tempFile.delete()
+					}
 					p2p.onImportedContentStored(key, contentFile)
 					contentSaved = true
 				} catch (e: Exception) {
+					tempFile.delete()
 					log("Failed to write portable content for $key: ${e.message}")
 				}
+			}
+
+			var metaSaved = false
+			if (!alreadyHasMeta && parsedMetaBytes != null) {
+				val originalTime = metaEntry.lastModified.takeIf { it > 0 } ?: System.currentTimeMillis()
+				p2p.putImportedMeta(key, parsedMeta, originalTime, parsedMetaBytes)
+				metaSaved = true
 			}
 
 			if (metaSaved || contentSaved) {
