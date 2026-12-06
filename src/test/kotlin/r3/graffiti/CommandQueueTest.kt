@@ -56,9 +56,9 @@ class CommandQueueTest {
 		// Verify that staged file was deleted on completion
 		assertFalse(stagedFile1.exists(), "Staged file should be deleted after processing")
 
-		// Verify file timestamps on disk preserve creation order (ts1 < ts2)
-		val fileTime1 = File(p2p.metaDir, cmd1.resultKey.toString()).lastModified()
-		val fileTime2 = File(p2p.metaDir, cmd2.resultKey.toString()).lastModified()
+		// Verify timestamps in index preserve creation order (ts1 < ts2)
+		val fileTime1 = p2p.getMetaTimeByKey(cmd1.resultKey!!)!!
+		val fileTime2 = p2p.getMetaTimeByKey(cmd2.resultKey!!)!!
 
 		assertEquals(ts1, fileTime1, "File 1 timestamp should match ts1")
 		assertEquals(ts2, fileTime2, "File 2 timestamp should match ts2")

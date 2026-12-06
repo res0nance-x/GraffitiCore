@@ -1,38 +1,40 @@
 package r3.graffiti
 
 import r3.io.Writable
-import r3.pke.BigIntegerWritable
+import r3.pke.P521_COMPRESSED_POINT_BYTES
 import r3.pke.Peer
 import r3.pke.Signature
-import r3.pke.toFixedUnsignedBytes
-import r3.pke.validateGroupElement
+import r3.pke.decodeCompressedPoint
+import r3.pke.encodeCompressedPoint
+import r3.pke.validateCurvePoint
 import r3.source.BlockWritable
 import r3.source.StringWritable
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.math.BigInteger
+import java.io.IOException
+import java.security.spec.ECPoint
 
 /**
- * Step 1 of mutual authenticated DH challenge-response handshake.
+ * Step 1 of mutual authenticated ECDH challenge-response handshake.
  *
  * Both peers send this immediately on connection.
  * [nonce] is 32 cryptographically random bytes chosen by the sender.
- * [ephemeralDhPublic] is the sender's fresh ephemeral MODP DH public value g^e mod p.
+ * [ephemeralDhPublic] is the sender's fresh ephemeral P-521 ECDH public point.
  */
 class ChallengeMessage(
 	val nonce: ByteArray,
-	val ephemeralDhPublic: BigInteger
+	val ephemeralDhPublic: ECPoint
 ) : Writable {
 	init {
 		require(nonce.size == 32) { "Challenge nonce must be 32 bytes, got ${nonce.size}" }
-		validateGroupElement(ephemeralDhPublic)
+		validateCurvePoint(ephemeralDhPublic)
 	}
 
 	override fun write(dos: DataOutputStream) {
 		StringWritable(type).write(dos)
 		BlockWritable(nonce).write(dos)
-		BigIntegerWritable(ephemeralDhPublic).write(dos)
+		dos.write(encodeCompressedPoint(ephemeralDhPublic))
 	}
 
 	companion object {
@@ -41,14 +43,20 @@ class ChallengeMessage(
 			val type = StringWritable.read(dis).str
 			if (type != this.type) error("Invalid message type: $type")
 			val nonce = BlockWritable.read(dis, maxSize = 64).arr
-			val ephemeralDhPublic = BigIntegerWritable.read(dis).bi
+			val pointBytes = ByteArray(P521_COMPRESSED_POINT_BYTES)
+			dis.readFully(pointBytes)
+			val ephemeralDhPublic = try {
+				decodeCompressedPoint(pointBytes)
+			} catch (e: IllegalArgumentException) {
+				throw IOException("Invalid ephemeral P-521 point in ChallengeMessage: ${e.message}", e)
+			}
 			return ChallengeMessage(nonce, ephemeralDhPublic)
 		}
 	}
 }
 
 /**
- * Step 2 of mutual authenticated DH challenge-response handshake.
+ * Step 2 of mutual authenticated ECDH challenge-response handshake.
  *
  * Sent in response to a received [ChallengeMessage].
  * [peer] is the sender's static public key.
@@ -62,8 +70,8 @@ class ChallengeResponseMessage(
 ) : Writable {
 	fun isValidFor(
 		ourNonce: ByteArray,
-		ourEphemeralPub: BigInteger,
-		peerEphemeralPub: BigInteger
+		ourEphemeralPub: ECPoint,
+		peerEphemeralPub: ECPoint
 	): Boolean = try {
 		val transcript = buildHandshakeTranscript(
 			peerNonce = ourNonce,
@@ -90,17 +98,17 @@ class ChallengeResponseMessage(
 
 		fun buildHandshakeTranscript(
 			peerNonce: ByteArray,
-			peerEphemeralPub: BigInteger,
-			signerEphemeralPub: BigInteger,
+			peerEphemeralPub: ECPoint,
+			signerEphemeralPub: ECPoint,
 			isRelay: Boolean,
 			isBridge: Boolean
 		): ByteArray {
 			val baos = ByteArrayOutputStream()
 			DataOutputStream(baos).use { dos ->
-				dos.write("graffiti-v2-handshake".toByteArray(Charsets.UTF_8))
+				dos.write("graffiti-p521-handshake".toByteArray(Charsets.UTF_8))
 				dos.write(peerNonce)
-				dos.write(peerEphemeralPub.toFixedUnsignedBytes())
-				dos.write(signerEphemeralPub.toFixedUnsignedBytes())
+				dos.write(encodeCompressedPoint(peerEphemeralPub))
+				dos.write(encodeCompressedPoint(signerEphemeralPub))
 				dos.writeBoolean(isRelay)
 				dos.writeBoolean(isBridge)
 			}

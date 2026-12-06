@@ -351,6 +351,7 @@ class GraffitiP2P(
 					!nodePeerMap.containsKey(node)
 				) {
 					logNodeError(node, "Rejected unauthenticated message type: $type")
+					file?.delete()
 					node.close()
 					return@contentHandler
 				}
@@ -755,20 +756,19 @@ class GraffitiP2P(
 				node.close()
 				return
 			}
-			val sharedSecret = msg.ephemeralDhPublic.modPow(state.ourEphSecret, prime)
-			val ourPubBytes = state.ourEphPublic.toFixedUnsignedBytes()
-			val peerPubBytes = msg.ephemeralDhPublic.toFixedUnsignedBytes()
-			val cmp = state.ourEphPublic.compareTo(msg.ephemeralDhPublic)
+			val sharedSecret = ecdhSharedSecret(state.ourEphSecret, msg.ephemeralDhPublic)
+			val ourPubBytes = encodeCompressedPoint(state.ourEphPublic)
+			val peerPubBytes = encodeCompressedPoint(msg.ephemeralDhPublic)
+			val cmp = compareUnsignedBytes(ourPubBytes, peerPubBytes)
 			val salt = if (cmp < 0) {
 				state.ourNonce + msg.nonce + ourPubBytes + peerPubBytes
 			} else {
 				msg.nonce + state.ourNonce + peerPubBytes + ourPubBytes
 			}
-			val sendInfo = if (cmp < 0) "graffiti-v2-tx-low-to-high" else "graffiti-v2-tx-high-to-low"
-			val recvInfo = if (cmp < 0) "graffiti-v2-tx-high-to-low" else "graffiti-v2-tx-low-to-high"
-			val sharedBytes = sharedSecret.toFixedUnsignedBytes()
-			val sendKey = hkdfSha256(sharedBytes, salt, sendInfo.toByteArray(Charsets.UTF_8), 32)
-			val recvKey = hkdfSha256(sharedBytes, salt, recvInfo.toByteArray(Charsets.UTF_8), 32)
+			val sendInfo = if (cmp < 0) "graffiti-p521-tx-low-to-high" else "graffiti-p521-tx-high-to-low"
+			val recvInfo = if (cmp < 0) "graffiti-p521-tx-high-to-low" else "graffiti-p521-tx-low-to-high"
+			val sendKey = hkdfSha256(sharedSecret, salt, sendInfo.toByteArray(Charsets.UTF_8), 32)
+			val recvKey = hkdfSha256(sharedSecret, salt, recvInfo.toByteArray(Charsets.UTF_8), 32)
 
 			state.peerNonce = msg.nonce
 			state.peerEphPublic = msg.ephemeralDhPublic
@@ -2161,12 +2161,16 @@ class GraffitiP2P(
 	internal fun getDirectNodeForPeer(peerKey: PeerKey): TCPNode? =
 		directNodes.firstOrNull { !it.isClosed() && nodePeerMap[it]?.key == peerKey }
 
+	internal fun markAuthenticatedForTest(node: TCPNode, peer: Peer) {
+		nodePeerMap[node] = peer
+	}
+
 	private class HandshakeState(
 		val ourNonce: ByteArray,
 		val ourEphSecret: BigInteger,
-		val ourEphPublic: BigInteger,
+		val ourEphPublic: java.security.spec.ECPoint,
 		@Volatile var peerNonce: ByteArray? = null,
-		@Volatile var peerEphPublic: BigInteger? = null,
+		@Volatile var peerEphPublic: java.security.spec.ECPoint? = null,
 		@Volatile var recvKey: ByteArray? = null
 	)
 
@@ -2176,8 +2180,8 @@ class GraffitiP2P(
 	private fun getOrCreateHandshakeState(node: TCPNode): HandshakeState {
 		return nodeHandshakeMap.computeIfAbsent(node) {
 			val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
-			val ephSecret = randomDhExponent()
-			val ephPublic = generator.modPow(ephSecret, prime)
+			val ephSecret = randomCurveScalar()
+			val ephPublic = scalarMultiplyG(ephSecret)
 			HandshakeState(nonce, ephSecret, ephPublic)
 		}
 	}

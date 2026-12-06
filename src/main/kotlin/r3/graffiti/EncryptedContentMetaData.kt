@@ -14,14 +14,15 @@ import r3.source.BlockWritable
 import r3.source.Source
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.io.InputStream
-import java.math.BigInteger
+import java.security.spec.ECPoint
 
 class EncryptedContentMetaData(
 	val eMeta: ByteArray,
 	val author: PeerKey,
 	val recipient: IdentityKey,
-	val my: BigInteger,
+	val my: ECPoint,
 	val ePass: ByteArray,
 	val contentKey: ContentKey,
 	val sign: Signature
@@ -37,7 +38,7 @@ class EncryptedContentMetaData(
 			error("The recipient key doesn't match the supplied identity key")
 		}
 		val kek = identity.deriveSharedSecretKey(my)
-		val passAad = author.arr + recipient.arr + my.toFixedUnsignedBytes()
+		val passAad = author.arr + recipient.arr + encodeCompressedPoint(my)
 		val masterPass = Password256(aesGcmDecrypt(kek, ePass, aad = passAad))
 		val metaKey = deriveSubPassword(masterPass, "meta-aead-key").arr
 		val metaAad = author.arr + recipient.arr + contentKey.arr
@@ -48,7 +49,7 @@ class EncryptedContentMetaData(
 
 	fun verify(peer: Peer): Boolean {
 		if (peer.key != author) return false
-		if (my < BigInteger.TWO || my > prime - BigInteger.TWO) return false
+		if (!isValidCurvePoint(my)) return false
 		val transcript = buildMetaSignTranscript(author, recipient, my, ePass, contentKey, eMeta)
 		return peer.verify(transcript, sign)
 	}
@@ -105,7 +106,7 @@ class EncryptedContentMetaData(
 	override fun write(dos: DataOutputStream) {
 		author.write(dos)
 		recipient.write(dos)
-		BigIntegerWritable(my).write(dos)
+		dos.write(encodeCompressedPoint(my))
 		BlockWritable(ePass).write(dos)
 		contentKey.write(dos)
 		sign.write(dos)
@@ -120,9 +121,12 @@ class EncryptedContentMetaData(
 		fun read(dis: DataInputStream): EncryptedContentMetaData {
 			val author = PeerKey.read(dis)
 			val recipient = IdentityKey.read(dis)
-			val my = BigIntegerWritable.read(dis).bi
-			if (my < BigInteger.TWO || my > prime - BigInteger.TWO) {
-				throw java.io.IOException("Invalid DH public key in EncryptedContentMetaData")
+			val myBytes = ByteArray(P521_COMPRESSED_POINT_BYTES)
+			dis.readFully(myBytes)
+			val my = try {
+				decodeCompressedPoint(myBytes)
+			} catch (e: IllegalArgumentException) {
+				throw IOException("Invalid P-521 ephemeral point in EncryptedContentMetaData: ${e.message}", e)
 			}
 			val ePass = BlockWritable.read(dis, maxSize = 256).arr
 			val contentKey = ContentKey.read(dis)

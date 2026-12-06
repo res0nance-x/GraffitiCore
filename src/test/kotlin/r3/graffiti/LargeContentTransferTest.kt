@@ -67,9 +67,9 @@ class LargeContentTransferTest {
 		}
 
 		// Alice has the content locally as regular content
-		val aliceMessages = p2pA.metaDir.listFiles { f -> f.isFile } ?: emptyArray()
+		val aliceMessages = p2pA.listAllMeta().toList()
 		assertTrue(aliceMessages.isNotEmpty(), "Alice should have created message metadata")
-		val msgKey = EncryptedMetaKey(aliceMessages[0].name)
+		val msgKey = aliceMessages[0].key
 		assertTrue(p2pA.hasContent(msgKey), "Alice should have local content")
 
 		// Push to Bob
@@ -79,7 +79,7 @@ class LargeContentTransferTest {
 		val syncDeadline = System.currentTimeMillis() + 10000L
 		var bobReceivedMeta = false
 		while (System.currentTimeMillis() < syncDeadline && !bobReceivedMeta) {
-			if (File(p2pB.metaDir, msgKey.toString()).exists()) {
+			if (p2pB.getMetaByKey(msgKey) != null) {
 				bobReceivedMeta = true
 			} else {
 				Thread.sleep(50)
@@ -172,15 +172,15 @@ class LargeContentTransferTest {
 			Thread.sleep(50)
 		}
 
-		val senderMeta = p2pSender.metaDir.listFiles { f -> f.isFile }?.firstOrNull()
+		val senderMeta = p2pSender.listAllMeta().firstOrNull()
 		assertNotNull(senderMeta)
-		val msgKey = EncryptedMetaKey(senderMeta!!.name)
+		val msgKey = senderMeta!!.key
 
 		p2pSender.pushNewMessage(msgKey)
 		Thread.sleep(1000)
 
 		// Relay should have ignored this message completely because it exceeds 1000 bytes
-		assertFalse(File(p2pRelay.metaDir, msgKey.toString()).exists(), "Relay must ignore messages exceeding its size threshold")
+		assertNull(p2pRelay.getMetaByKey(msgKey), "Relay must ignore messages exceeding its size threshold")
 		assertFalse(p2pRelay.hasContent(msgKey), "Relay must not store content exceeding its size threshold")
 
 		nodeToSender.close()
@@ -243,16 +243,15 @@ class LargeContentTransferTest {
 			put("file", "archive.pack")
 		}, FileContent(uploadFile))
 
-		val metaFile = p2pHolderPeer.metaDir.listFiles { f -> f.isFile }!!.first()
-		val msgKey = EncryptedMetaKey(metaFile.name)
+		val msgKey = p2pHolderPeer.listAllMeta().first().key
 		p2pHolderPeer.pushNewMessage(msgKey)
 
 		// Wait for Receiver to receive metadata only
 		val metaDeadline = System.currentTimeMillis() + 5000L
-		while (System.currentTimeMillis() < metaDeadline && !File(p2pReceiver.metaDir, msgKey.toString()).exists()) {
+		while (System.currentTimeMillis() < metaDeadline && p2pReceiver.getMetaByKey(msgKey) == null) {
 			Thread.sleep(50)
 		}
-		assertTrue(File(p2pReceiver.metaDir, msgKey.toString()).exists(), "Receiver should have metadata")
+		assertNotNull(p2pReceiver.getMetaByKey(msgKey), "Receiver should have metadata")
 		assertFalse(p2pReceiver.hasContent(msgKey), "Receiver should not have auto-downloaded large content")
 
 		// Simulate contentHolders cleared (e.g. after reconnect) or pointing to EmptyPeer first

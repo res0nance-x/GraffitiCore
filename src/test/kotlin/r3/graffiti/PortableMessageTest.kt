@@ -58,7 +58,7 @@ class PortableMessageTest {
 		// 5. Verify Bob now has Alice's peer, the message meta, content, and original timestamp
 		assertNotNull(p2pB.getPeerByKey(alice.asPeer().key))
 		assertTrue(p2pB.hasContent(encKey))
-		assertEquals(messageTime, File(p2pB.metaDir, "$encKey").lastModified())
+		assertEquals(messageTime, p2pB.getMetaTimeByKey(encKey))
 
 		// Decrypt and verify payload
 		val decrypted = p2pB.getContent(encKey)

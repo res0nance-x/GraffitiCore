@@ -124,8 +124,7 @@ class P2PVerificationAndWhitelistTest {
 
 		// Create encrypted content from Alice to Bob via pkeEncrypt
 		val encKey = p2pA.pkeEncrypt(TestStringContent("Hello Bob"), alice, bob.asPeer())
-		val metaFile = File(p2pA.metaDir, "$encKey")
-		val eMeta = metaFile.toDataInputStream().use { EncryptedContentMetaData.read(it) }
+		val eMeta = p2pA.getMetaByKey(encKey)!!
 		val sourceContentFile = File(p2pA.contentDir, "$encKey")
 
 		// Copy content file to a temp file for feeding Bob's contentHandler
@@ -143,13 +142,14 @@ class P2PVerificationAndWhitelistTest {
 			Socket("127.0.0.1", port).use { clientSocket ->
 				serverSocket.accept().use { acceptedSocket ->
 					val nodeB = r3.net.tcp.TCPNode(acceptedSocket, p2pB.blockHandler)
+					p2pB.markAuthenticatedForTest(nodeB, p2pA.serverIdentity.asPeer())
 
 					// Calling contentHandler: should reject because author is unknown
 					p2pB.contentHandler(nodeB, rawHead, tempContentFile)
 
 					// Content must NOT be stored
 					assertFalse(File(p2pB.contentDir, "$encKey").exists())
-					assertFalse(File(p2pB.metaDir, "$encKey").exists())
+					assertNull(p2pB.getMetaByKey(encKey))
 					assertFalse(p2pB.hasContent(encKey))
 					// Temp file should have been deleted
 					assertFalse(tempContentFile.exists())
@@ -165,7 +165,7 @@ class P2PVerificationAndWhitelistTest {
 
 					// Now content should be verified and stored!
 					assertTrue(File(p2pB.contentDir, "$encKey").exists())
-					assertTrue(File(p2pB.metaDir, "$encKey").exists())
+					assertNotNull(p2pB.getMetaByKey(encKey))
 					assertTrue(p2pB.hasContent(encKey))
 
 					nodeB.close()

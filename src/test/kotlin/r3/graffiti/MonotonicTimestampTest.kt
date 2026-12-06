@@ -68,9 +68,9 @@ class MonotonicTimestampTest {
 			keys.add(key)
 		}
 
-		// Verify files on disk have strictly increasing lastModified timestamps
+		// Verify timestamps in index have strictly increasing values
 		val fileTimes = keys.map { key ->
-			File(p2p.metaDir, "$key").lastModified()
+			p2p.getMetaTimeByKey(key)!!
 		}
 
 		for (i in 0 until fileTimes.size - 1) {
@@ -94,8 +94,7 @@ class MonotonicTimestampTest {
 
 		val createdMeta = (1..3).map { i ->
 			val encKey = senderP2P.pkeEncrypt(TestStringContent("Payload $i"), senderAlice, bob.asPeer())
-			val metaFile = File(senderP2P.metaDir, "$encKey")
-			metaFile.toDataInputStream().use { EncryptedContentMetaData.read(it) }
+			senderP2P.getMetaByKey(encKey)!!
 		}
 
 		// Simulate QueryResponseMessage pre-registering order: item1, item2, item3
@@ -106,16 +105,14 @@ class MonotonicTimestampTest {
 		// Now simulate content arriving in reverse order: item3, then item1, then item2
 		val receiveOrder = listOf(createdMeta[2], createdMeta[0], createdMeta[1])
 		receiveOrder.forEach { eMeta ->
-			val metaFile = File(p2p.metaDir, eMeta.key.toString())
-			metaFile.writeBytes(eMeta.serialize())
 			val ts = p2p.queryOrderTimestamps.remove(eMeta.key) ?: p2p.nextMonotonicTimestamp()
-			metaFile.setLastModified(ts)
+			p2p.putImportedMeta(eMeta.key, eMeta, ts, eMeta.serialize())
 		}
 
-		// Check the files on disk: item1 must be < item2 < item3
-		val time1 = File(p2p.metaDir, "${createdMeta[0].key}").lastModified()
-		val time2 = File(p2p.metaDir, "${createdMeta[1].key}").lastModified()
-		val time3 = File(p2p.metaDir, "${createdMeta[2].key}").lastModified()
+		// Check timestamps in index: item1 must be < item2 < item3
+		val time1 = p2p.getMetaTimeByKey(createdMeta[0].key)!!
+		val time2 = p2p.getMetaTimeByKey(createdMeta[1].key)!!
+		val time3 = p2p.getMetaTimeByKey(createdMeta[2].key)!!
 
 		assertTrue(time1 < time2, "Item 1 ($time1) should be earlier than Item 2 ($time2)")
 		assertTrue(time2 < time3, "Item 2 ($time2) should be earlier than Item 3 ($time3)")

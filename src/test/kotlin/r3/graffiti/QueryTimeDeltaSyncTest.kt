@@ -115,8 +115,7 @@ class QueryTimeDeltaSyncTest {
 
 		// Create a 4th message on server for a new identity BEFORE client creates it
 		val alice2IdentitySeed = "client-alice-2"
-		val byteSeed = alice2IdentitySeed.toByteArray().hash256()
-		val prospectiveAlice2 = Identity(byteSeed)
+		val prospectiveAlice2 = Identity(alice2IdentitySeed)
 		val msg4Key = serverP2P.pkeEncrypt(TestStringContent("Message 4 for Alice 2"), bob, prospectiveAlice2.asPeer())
 		assertTrue(serverP2P.hasContent(msg4Key))
 

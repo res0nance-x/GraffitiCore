@@ -17,7 +17,7 @@ fun ContentMeta.encrypt(
 	val eMeta = aesGcmEncrypt(metaKey, this.serialize(), aad = metaAad)
 
 	val (my, kek) = recipient.createShared()
-	val passAad = author.key.arr + recipient.key.arr + my.toFixedUnsignedBytes()
+	val passAad = author.key.arr + recipient.key.arr + encodeCompressedPoint(my)
 	val ePass = aesGcmEncrypt(kek, masterPass.arr, aad = passAad)
 
 	val sign = author.signMeta(recipient, my, ePass, encryptedFileHash, eMeta)

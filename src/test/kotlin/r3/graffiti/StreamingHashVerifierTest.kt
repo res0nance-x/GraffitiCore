@@ -15,11 +15,11 @@ class StreamingHashVerifierTest {
 		val rawData = ByteArray(1024 * 1024 * 2) // 2 MB
 		srnd.nextBytes(rawData)
 
-		val expectedHash = rawData.hash256()
 		val pass = Password256.createPassword()
 		val encrypted = Encrypt.encrypt(pass, rawData)
+		val expectedHash = encrypted.hash256()
 
-		val verifier = StreamingHashVerifier(pass, expectedHash, rawData.size.toLong())
+		val verifier = StreamingHashVerifier(expectedHash, encrypted.size.toLong())
 		val chunkSize = 65536
 		var offset = 0
 		while (offset < encrypted.size) {
@@ -39,14 +39,14 @@ class StreamingHashVerifierTest {
 		val rawData = ByteArray(1024 * 512) // 512 KB
 		srnd.nextBytes(rawData)
 
-		val expectedHash = rawData.hash256()
 		val pass = Password256.createPassword()
 		val encrypted = Encrypt.encrypt(pass, rawData)
+		val expectedHash = encrypted.hash256()
 
 		// Corrupt one byte in ciphertext
 		encrypted[encrypted.size / 2] = (encrypted[encrypted.size / 2].toInt() xor 0xFF).toByte()
 
-		val verifier = StreamingHashVerifier(pass, expectedHash, rawData.size.toLong())
+		val verifier = StreamingHashVerifier(expectedHash, encrypted.size.toLong())
 		val chunkSize = 32768
 		var offset = 0
 		while (offset < encrypted.size) {

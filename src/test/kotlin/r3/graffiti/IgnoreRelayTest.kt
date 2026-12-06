@@ -43,14 +43,14 @@ class IgnoreRelayTest {
 		assertTrue(ignoreAliceRes.getBoolean("ok"))
 		assertTrue(ignoreAliceRes.getBoolean("ignored"))
 		assertTrue(p2p.isIdentityIgnored(alice.key))
-		assertTrue(File(p2p.ignoredIdentitiesDir, alice.key.toString()).exists())
+		assertTrue(p2p.listIgnoredIdentities().contains(alice.key))
 
 		// 3. Toggle alice identity back to watched
 		val unignoreAliceRes = JSONObject(api.handle(ignoreAliceHeader, null)!!.readString())
 		assertTrue(unignoreAliceRes.getBoolean("ok"))
 		assertFalse(unignoreAliceRes.getBoolean("ignored"))
 		assertFalse(p2p.isIdentityIgnored(alice.key))
-		assertFalse(File(p2p.ignoredIdentitiesDir, alice.key.toString()).exists())
+		assertFalse(p2p.listIgnoredIdentities().contains(alice.key))
 
 		// 4. Ignore content key via API
 		val ignoreMsgHeader = JSONObject()
@@ -60,7 +60,7 @@ class IgnoreRelayTest {
 		assertTrue(ignoreMsgRes.getBoolean("ok"))
 		assertTrue(ignoreMsgRes.getBoolean("ignored"))
 		assertTrue(p2p.isContentIgnored(msgKey))
-		assertTrue(File(p2p.ignoredContentDir, msgKey.toString()).exists())
+		assertTrue(p2p.listIgnoredContent().contains(msgKey))
 
 		// Check /api/messages shows ignored: true
 		val listMsgHeader = JSONObject().put("path", "/api/messages").put("method", "GET")

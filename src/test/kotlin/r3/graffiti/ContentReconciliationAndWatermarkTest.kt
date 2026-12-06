@@ -3,6 +3,7 @@ package r3.graffiti
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import r3.io.serialize
 import r3.source.readString
 import java.io.File
 import java.net.ServerSocket
@@ -24,15 +25,16 @@ class ContentReconciliationAndWatermarkTest {
 		val msgKey = serverP2P.pkeEncrypt(TestStringContent("Hello resilient P2P!"), bob, alice.asPeer())
 		assertTrue(serverP2P.hasContent(msgKey))
 
-		// Simulate client having only the metadata file (interrupted transfer or sync drop)
-		val serverMetaFile = File(serverP2P.metaDir, "$msgKey")
-		val clientMetaFile = File(clientP2P.metaDir, "$msgKey")
-		serverMetaFile.copyTo(clientMetaFile, overwrite = true)
+		// Simulate client having only the metadata entry (interrupted transfer or sync drop)
+		val serverMeta = serverP2P.getMetaByKey(msgKey)!!
+		val serverMetaTime = serverP2P.getMetaTimeByKey(msgKey)!!
+		clientP2P.putImportedMeta(msgKey, serverMeta, serverMetaTime, serverMeta.serialize())
+		clientP2P.saveMetaIndex()
 
 		// Restart client P2P to simulate starting with orphan metadata
 		val restartedClient = GraffitiP2P(clientDir)
 		restartedClient.createIdentity("alice")
-		assertTrue(restartedClient.metaDir.resolve("$msgKey").exists(), "Client should have metadata")
+		assertNotNull(restartedClient.getMetaByKey(msgKey), "Client should have metadata")
 		assertFalse(restartedClient.hasContent(msgKey), "Client should NOT yet have content")
 
 		// Start server
@@ -109,7 +111,9 @@ class ContentReconciliationAndWatermarkTest {
 		assertTrue(totalLength > 30_000L, "Payload should be large (> 30KB)")
 
 		// Copy metadata to client, simulating metadata received before transfer drop
-		File(serverP2P.metaDir, "$msgKey").copyTo(File(clientP2P.metaDir, "$msgKey"), overwrite = true)
+		val serverMeta2 = serverP2P.getMetaByKey(msgKey)!!
+		clientP2P.putImportedMeta(msgKey, serverMeta2, serverP2P.getMetaTimeByKey(msgKey)!!, serverMeta2.serialize())
+		clientP2P.saveMetaIndex()
 
 		// Simulate partial .part file on client (first 15,000 bytes already downloaded)
 		val partBytesLength = 15_000
