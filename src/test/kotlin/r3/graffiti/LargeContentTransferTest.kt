@@ -27,8 +27,8 @@ class LargeContentTransferTest {
 		p2pA.startTCPServer(0)
 		val portA = p2pA.serverPort!!
 
-		val alice = p2pA.createIdentity("alice-sender")
-		val bob = p2pB.createIdentity("bob-receiver")
+		val alice = p2pA.createIdentity()
+		val bob = p2pB.createIdentity()
 
 		p2pA.savePeer(bob.asPeer())
 		p2pA.savePeer(p2pB.serverIdentity.asPeer())
@@ -144,8 +144,8 @@ class LargeContentTransferTest {
 		p2pSender.startTCPServer(0)
 		val senderPort = p2pSender.serverPort!!
 
-		val alice = p2pSender.createIdentity("alice-sender")
-		val someone = p2pSender.createIdentity("someone-dest")
+		val alice = p2pSender.createIdentity()
+		val someone = p2pSender.createIdentity()
 
 		// Connect Relay -> Sender
 		val nodeToSender = p2pRelay.getTCPNode(InetSocketAddress("127.0.0.1", senderPort))
@@ -211,8 +211,8 @@ class LargeContentTransferTest {
 		val emptyPeerPort = p2pEmptyPeer.serverPort!!
 		val holderPeerPort = p2pHolderPeer.serverPort!!
 
-		val alice = p2pHolderPeer.createIdentity("alice-author")
-		val bob = p2pReceiver.createIdentity("bob-recipient")
+		val alice = p2pHolderPeer.createIdentity()
+		val bob = p2pReceiver.createIdentity()
 		p2pHolderPeer.savePeer(bob.asPeer())
 		p2pReceiver.savePeer(alice.asPeer())
 

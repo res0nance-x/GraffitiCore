@@ -18,8 +18,8 @@ class ContentReconciliationAndWatermarkTest {
 		val serverP2P = GraffitiP2P(serverDir, relayEnabledAtStartup = true)
 		val clientP2P = GraffitiP2P(clientDir)
 
-		val alice = clientP2P.createIdentity("alice")
-		val bob = serverP2P.createIdentity("bob")
+		val alice = clientP2P.createIdentity()
+		val bob = serverP2P.createIdentity()
 
 		// Create a message on server addressed to alice
 		val msgKey = serverP2P.pkeEncrypt(TestStringContent("Hello resilient P2P!"), bob, alice.asPeer())
@@ -33,7 +33,7 @@ class ContentReconciliationAndWatermarkTest {
 
 		// Restart client P2P to simulate starting with orphan metadata
 		val restartedClient = GraffitiP2P(clientDir)
-		restartedClient.createIdentity("alice")
+		restartedClient.importIdentity(alice)
 		assertNotNull(restartedClient.getMetaByKey(msgKey), "Client should have metadata")
 		assertFalse(restartedClient.hasContent(msgKey), "Client should NOT yet have content")
 
@@ -63,8 +63,8 @@ class ContentReconciliationAndWatermarkTest {
 		val serverP2P = GraffitiP2P(serverDir, relayEnabledAtStartup = true)
 		val clientP2P = GraffitiP2P(clientDir)
 
-		val alice = clientP2P.createIdentity("alice")
-		val bob = serverP2P.createIdentity("bob")
+		val alice = clientP2P.createIdentity()
+		val bob = serverP2P.createIdentity()
 
 		// Create message on server
 		val msgKey = serverP2P.pkeEncrypt(TestStringContent("Message 1"), bob, alice.asPeer())
@@ -98,8 +98,8 @@ class ContentReconciliationAndWatermarkTest {
 		val serverP2P = GraffitiP2P(serverDir, relayEnabledAtStartup = true)
 		val clientP2P = GraffitiP2P(clientDir)
 
-		val alice = clientP2P.createIdentity("alice")
-		val bob = serverP2P.createIdentity("bob")
+		val alice = clientP2P.createIdentity()
+		val bob = serverP2P.createIdentity()
 
 		// 50 KB text payload
 		val largeText = "Resumable chunk transfer resiliency test payload: ".repeat(1200)
@@ -136,7 +136,7 @@ class ContentReconciliationAndWatermarkTest {
 
 		// Restart client P2P to simulate resumption on reconnect
 		val restartedClient = GraffitiP2P(clientDir)
-		restartedClient.createIdentity("alice")
+		restartedClient.importIdentity(alice)
 		assertFalse(restartedClient.hasContent(msgKey), "Client should not have completed content yet")
 		assertTrue(File(restartedClient.tmpDir, "$msgKey.part").exists(), ".part file should persist across restart")
 

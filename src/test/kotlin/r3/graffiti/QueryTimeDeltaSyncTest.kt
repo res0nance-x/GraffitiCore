@@ -56,8 +56,8 @@ class QueryTimeDeltaSyncTest {
 		val serverP2P = GraffitiP2P(serverDir, relayEnabledAtStartup = true)
 		val clientP2P = GraffitiP2P(clientDir)
 
-		val alice = clientP2P.createIdentity("client-alice")
-		val bob = serverP2P.createIdentity("server-bob")
+		val alice = clientP2P.createIdentity()
+		val bob = serverP2P.createIdentity()
 
 		// Create 2 messages on server addressed to alice
 		val msg1Key = serverP2P.pkeEncrypt(TestStringContent("Message 1"), bob, alice.asPeer())
@@ -113,14 +113,13 @@ class QueryTimeDeltaSyncTest {
 		val queryTimeBeforeNewIdentity = clientP2P.getPeerQueryTime(clientNode)
 		assertTrue(queryTimeBeforeNewIdentity > 0L)
 
-		// Create a 4th message on server for a new identity BEFORE client creates it
-		val alice2IdentitySeed = "client-alice-2"
-		val prospectiveAlice2 = Identity(alice2IdentitySeed)
+		// Create a 4th message on server for a new identity BEFORE client imports it
+		val prospectiveAlice2 = Identity()
 		val msg4Key = serverP2P.pkeEncrypt(TestStringContent("Message 4 for Alice 2"), bob, prospectiveAlice2.asPeer())
 		assertTrue(serverP2P.hasContent(msg4Key))
 
-		// Client creates the new identity. This should reset query time to 0 and sync, retrieving msg4
-		val alice2 = clientP2P.createIdentity(alice2IdentitySeed)
+		// Client imports the new identity. This should reset query time to 0 and sync, retrieving msg4
+		val alice2 = clientP2P.importIdentity(prospectiveAlice2)
 		assertEquals(prospectiveAlice2.key, alice2.key)
 
 		val deadline3 = System.currentTimeMillis() + 5000L

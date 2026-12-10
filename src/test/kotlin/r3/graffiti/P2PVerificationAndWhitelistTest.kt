@@ -24,7 +24,7 @@ class P2PVerificationAndWhitelistTest {
 		val api = GraffitiAPI(p2p) {}
 
 		// 1. Create a new identity
-		val iden = p2p.createIdentity("test-seed-alice")
+		val iden = p2p.createIdentity()
 		assertNotNull(iden)
 
 		// 2. Verify it is NOT automatically in peerCache
@@ -119,8 +119,8 @@ class P2PVerificationAndWhitelistTest {
 		val p2pA = GraffitiP2P(dirA)
 		val p2pB = GraffitiP2P(dirB)
 
-		val alice = p2pA.createIdentity("alice-author")
-		val bob = p2pB.createIdentity("bob-recipient")
+		val alice = p2pA.createIdentity()
+		val bob = p2pB.createIdentity()
 
 		// Create encrypted content from Alice to Bob via pkeEncrypt
 		val encKey = p2pA.pkeEncrypt(TestStringContent("Hello Bob"), alice, bob.asPeer())
@@ -182,8 +182,8 @@ class P2PVerificationAndWhitelistTest {
 		p2pA.startTCPServer(0)
 		val portA = p2pA.serverPort!!
 
-		val alice = p2pA.createIdentity("alice-author-flow")
-		val bob = p2pB.createIdentity("bob-recipient-flow")
+		val alice = p2pA.createIdentity()
+		val bob = p2pB.createIdentity()
 
 		// 1. Alice writes a message to Bob
 		val encKey = p2pA.pkeEncrypt(TestStringContent("Hello Bob through P2P"), alice, bob.asPeer())
@@ -214,7 +214,7 @@ class P2PVerificationAndWhitelistTest {
 		assertTrue(p2pB.isWhitelistEnabled())
 
 		// Alice creates another identity Charlie that Bob has NOT whitelisted
-		val charlie = p2pA.createIdentity("charlie-unwhitelisted")
+		val charlie = p2pA.createIdentity()
 		assertNull(p2pB.getPeerByKey(PeerKey(charlie.key.arr)))
 
 		val unwhitelistedKey = p2pA.pkeEncrypt(TestStringContent("Spam message"), charlie, bob.asPeer())

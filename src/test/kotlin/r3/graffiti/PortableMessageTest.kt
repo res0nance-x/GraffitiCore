@@ -21,8 +21,8 @@ class PortableMessageTest {
 		val p2pA = GraffitiP2P(dirA)
 		val p2pB = GraffitiP2P(dirB)
 
-		val alice = p2pA.createIdentity("AliceSeed").also { p2pA.setIdentityPersistence(it.key, true) }
-		val bob = p2pB.createIdentity("BobSeed").also { p2pB.setIdentityPersistence(it.key, true) }
+		val alice = p2pA.createIdentity().also { p2pA.setIdentityPersistence(it.key, true) }
+		val bob = p2pB.createIdentity().also { p2pB.setIdentityPersistence(it.key, true) }
 
 		val bobPeer = bob.asPeer()
 		p2pA.savePeer(bobPeer)
@@ -79,8 +79,8 @@ class PortableMessageTest {
 		val p2pA = GraffitiP2P(dirA)
 		val p2pB = GraffitiP2P(dirB)
 
-		val alice = p2pA.createIdentity("AliceSeed2").also { p2pA.setIdentityPersistence(it.key, true) }
-		val bob = p2pB.createIdentity("BobSeed2").also { p2pB.setIdentityPersistence(it.key, true) }
+		val alice = p2pA.createIdentity().also { p2pA.setIdentityPersistence(it.key, true) }
+		val bob = p2pB.createIdentity().also { p2pB.setIdentityPersistence(it.key, true) }
 		p2pA.savePeer(bob.asPeer())
 
 		// Alice creates message 1
@@ -119,8 +119,8 @@ class PortableMessageTest {
 		val apiA = GraffitiAPI(p2pA) {}
 		val apiB = GraffitiAPI(p2pB) {}
 
-		val alice = p2pA.createIdentity("AliceSeed3").also { p2pA.setIdentityPersistence(it.key, true) }
-		val bob = p2pB.createIdentity("BobSeed3").also { p2pB.setIdentityPersistence(it.key, true) }
+		val alice = p2pA.createIdentity().also { p2pA.setIdentityPersistence(it.key, true) }
+		val bob = p2pB.createIdentity().also { p2pB.setIdentityPersistence(it.key, true) }
 		p2pA.savePeer(bob.asPeer())
 
 		val key = p2pA.pkeEncrypt(TextContent("API Portable Test"), alice, bob.asPeer(), timestamp = 1720000000000L)

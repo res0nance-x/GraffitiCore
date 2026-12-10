@@ -104,6 +104,8 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			"/api/avatar" -> serveAvatar(header)
 			"/api/identities" -> listIdentities()
 			"/api/identity/create" -> createIdentity(header, content)
+			"/api/identity/export" -> exportIdentity(header, content)
+			"/api/identity/import" -> importIdentity(header, content)
 			"/api/identity/persist" -> persistIdentity(header)
 			"/api/identity/ignore" -> ignoreIdentity(header)
 			"/api/identity/remove" -> removeIdentity(header)
@@ -579,17 +581,74 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 	}
 
 	private fun createIdentity(header: JSONObject, content: Content?): Content {
-		val seed = content?.let {
+		val bodyJson = content?.let {
 			try {
-				JSONObject(it.readString()).optString("seed", null)
+				JSONObject(it.readString())
 			} catch (_: Exception) {
 				null
 			}
-		} ?: header.optString("seed", null) ?: return err("Missing 'seed' parameter")
-		val iden = p2p.createIdentity(seed)
+		}
+		val persistent = bodyJson?.optBoolean("persistent", false)
+			?: (header.optBoolean("persistent", false) || header.optString("persistent") == "true")
+		val iden = p2p.createIdentity(persistent = persistent)
 		stateManager.onIdentitiesChanged()
 		stateManager.onMessagesChanged()
 		return ok { put("name", iden.key.name).put("key", iden.key) }
+	}
+
+	private fun exportIdentity(header: JSONObject, content: Content?): Content {
+		val bodyJson = content?.let {
+			try {
+				JSONObject(it.readString())
+			} catch (_: Exception) {
+				null
+			}
+		}
+		val keyStr = bodyJson?.optString("key")?.takeIf { it.isNotEmpty() }
+			?: header.optString("key").takeIf { it.isNotEmpty() }
+			?: return err("Missing 'key' parameter")
+		val password = bodyJson?.optString("password")?.takeIf { it.isNotEmpty() }
+			?: header.optString("x-gsk-password").takeIf { it.isNotEmpty() }
+			?: header.optString("password").takeIf { it.isNotEmpty() }
+			?: return err("PASSWORD_REQUIRED")
+		val label = bodyJson?.optString("label") ?: header.optString("label", "")
+		return try {
+			val idKey = IdentityKey(keyStr)
+			val gskBytes = p2p.exportIdentityGsk(idKey, password, label)
+			BinaryContent(
+				gskBytes,
+				path = "${idKey.name}.gsk",
+				ext = "application/octet-stream"
+			)
+		} catch (e: Exception) {
+			err(e.message ?: "Failed to export identity")
+		}
+	}
+
+	private fun importIdentity(header: JSONObject, content: Content?): Content {
+		if (content == null) return err("No .gsk file provided")
+		val password = header.optString("x-gsk-password").takeIf { it.isNotEmpty() }
+			?: header.optString("password").takeIf { it.isNotEmpty() }
+			?: return err("PASSWORD_REQUIRED")
+		val persistent = header.optString("x-gsk-persistent") == "true" ||
+			header.optBoolean("persistent", false) ||
+			header.optString("persistent") == "true"
+		return try {
+			val rawBytes = content.createInputStream().use {
+				it.readNBytes(r3.pke.GraffitiSecretKey.MAX_GSK_SIZE + 1)
+			}
+			val (iden, label, alreadyExisted) = p2p.importIdentityGsk(rawBytes, password, persistent)
+			stateManager.onIdentitiesChanged()
+			stateManager.onMessagesChanged()
+			ok {
+				put("name", iden.key.name)
+				put("key", iden.key.toString())
+				put("label", label)
+				put("alreadyExisted", alreadyExisted)
+			}
+		} catch (e: Exception) {
+			err(e.message ?: "Failed to import identity")
+		}
 	}
 
 	private fun removeIdentity(header: JSONObject): Content {

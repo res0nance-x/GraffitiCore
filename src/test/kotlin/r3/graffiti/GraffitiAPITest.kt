@@ -112,9 +112,9 @@ class GraffitiAPITest {
 		val api = GraffitiAPI(p2p) {}
 
 		// 1. Create identities Alice, Bob, Charlie
-		val alice = p2p.createIdentity("alice-seed")
-		val bob = p2p.createIdentity("bob-seed")
-		val charlie = p2p.createIdentity("charlie-seed")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
+		val charlie = p2p.createIdentity()
 
 		// 2. Alice sends a message to Bob
 		val origContent = TestStringContent("Confidential info from Alice")
@@ -175,8 +175,8 @@ class GraffitiAPITest {
 		val p2p = GraffitiP2P(tempDir)
 		val api = GraffitiAPI(p2p) {}
 
-		val alice = p2p.createIdentity("alice-pack-seed")
-		val bob = p2p.createIdentity("bob-pack-seed")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		// 1. Begin pack creation
 		val beginHeader = JSONObject()
@@ -387,8 +387,8 @@ class GraffitiAPITest {
 		val p2p = GraffitiP2P(tempDir)
 		val api = GraffitiAPI(p2p) {}
 
-		val alice = p2p.createIdentity("alice-seed")
-		val bob = p2p.createIdentity("bob-seed")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		// 1. Alice sends text message to Bob
 		val sendHeader = JSONObject()
@@ -487,8 +487,8 @@ class GraffitiAPITest {
 		val events = mutableListOf<JSONObject>()
 		val api = GraffitiAPI(p2p) { evt -> events.add(evt) }
 
-		val alice = p2p.createIdentity("async-alice")
-		val bob = p2p.createIdentity("async-bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		// 1. Send file asynchronously
 		val sendFileHeader = JSONObject()

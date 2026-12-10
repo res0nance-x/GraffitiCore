@@ -38,6 +38,9 @@ export async function refreshIdentities(): Promise<void> {
             alert(`Ignore update failed: ${(err as Error).message}`);
          }
       },
+      onExport: (item: IdentityEntry) => {
+         void promptAndExportIdentity(item);
+      },
       onRemove: async (item: TableItem) => {
          const iden = item as IdentityEntry;
          if (iden.key === node.peerKey) {
@@ -76,56 +79,97 @@ export async function refresh(): Promise<void> {
    await Promise.all([refreshIdentities(), refreshPeers(), refreshWhitelist()]);
 }
 
-// ── Create Identity ───────────────────────────────────────────────────────────
+// ── Create / Export / Import Identity (.gsk) ─────────────────────────────────
+
+export async function promptAndExportIdentity(item: IdentityEntry): Promise<void> {
+   const data = await showDialog({
+      title: `Export ${item.name} (.gsk)`,
+      templateId: 'tpl-gsk-export',
+      confirmLabel: 'Export .gsk'
+   });
+   if (!data) return;
+   const password = data.password || '';
+   const confirmPassword = data.confirmPassword || '';
+   if (!password) {
+      alert('A passphrase is required.');
+      return;
+   }
+   if (password !== confirmPassword) {
+      alert('Passphrases do not match.');
+      return;
+   }
+   try {
+      await graffiti.exportIdentity(item.key, password, (data.label || '').trim());
+   } catch (err) {
+      alert(`Export failed: ${(err as Error).message}`);
+   }
+}
+
+export async function promptAndImportGskFile(file: File): Promise<void> {
+   const data = await showDialog({
+      title: `Import ${file.name}`,
+      templateId: 'tpl-gsk-import',
+      confirmLabel: 'Import'
+   });
+   if (!data) return;
+   const password = data.password || '';
+   if (!password) {
+      alert('A passphrase is required.');
+      return;
+   }
+   const persistent = data.saveOnDevice === 'on';
+   try {
+      const res = await graffiti.importIdentity(file, password, persistent);
+      await refreshIdentities();
+      const labelNote = res.label ? ` (${res.label})` : '';
+      alert(`Imported identity ${res.name}${labelNote}.`);
+   } catch (err) {
+      alert(`Import failed: ${(err as Error).message}`);
+   }
+}
 
 document.getElementById('create-identity')?.addEventListener('click', async () => {
    const data = await showDialog({
       title: 'Create Identity',
       templateId: 'tpl-identity-create',
-      confirmLabel: 'Create',
-      init: (body) => {
-         const seedInput = body.querySelector<HTMLInputElement>('#dlg-iden-seed');
-         const toggleBtn = body.querySelector<HTMLButtonElement>('#toggle-seed-visibility');
-         const toggleIcon = toggleBtn?.querySelector<HTMLSpanElement>('.material-symbols-outlined');
-         if (seedInput && toggleBtn && toggleIcon) {
-            toggleBtn.addEventListener('click', () => {
-               const isPassword = seedInput.type === 'password';
-               seedInput.type = isPassword ? 'text' : 'password';
-               toggleIcon.textContent = isPassword ? 'visibility_off' : 'visibility';
-               const label = isPassword ? 'Hide seed phrase' : 'Show seed phrase';
-               toggleBtn.title = label;
-               toggleBtn.setAttribute('aria-label', label);
-               seedInput.focus();
-            });
-         }
-      },
+      confirmLabel: 'Create'
    });
    if (!data) return;
-   const rawSeed = data.seed || '';
-   const splitByComma = data.splitByComma === 'on';
    const saveOnDevice = data.saveOnDevice === 'on';
-   const seeds = splitByComma
-      ? rawSeed.split(',').map((s: string) => s.trim()).filter((s: string) => s.length > 0)
-      : [rawSeed.trim()].filter(s => s.length > 0);
-   if (seeds.length === 0) {
-      alert('A seed phrase is required.');
-      return;
+   try {
+      await graffiti.createIdentity(saveOnDevice);
+      await refreshIdentities();
+   } catch (err) {
+      alert(`Create identity failed: ${(err as Error).message}`);
    }
-   const errors: string[] = [];
-   for (const seed of seeds) {
-      try {
-         const res = await graffiti.createIdentity(seed);
-         if (saveOnDevice && res?.key) {
-            await graffiti.setIdentityPersistence(res.key, true);
-         }
-      } catch (err) {
-         errors.push(`"${seed}": ${(err as Error).message}`);
-      }
+});
+
+document.getElementById('import-identity')?.addEventListener('click', () => {
+   (document.getElementById('import-identity-file') as HTMLInputElement)?.click();
+});
+
+document.getElementById('import-identity-file')?.addEventListener('change', async (e: Event) => {
+   const input = e.target as HTMLInputElement;
+   const file = input.files?.[0];
+   if (!file) return;
+   try {
+      await promptAndImportGskFile(file);
+   } finally {
+      input.value = '';
    }
-   await refreshIdentities();
-   if (errors.length > 0) {
-      alert(`Some identities failed to create:\n${errors.join('\n')}`);
+});
+
+const identitySection = document.getElementById('section-identity');
+identitySection?.addEventListener('dragover', (e: DragEvent) => {
+   if (e.dataTransfer?.types.includes('Files')) {
+      e.preventDefault();
    }
+});
+identitySection?.addEventListener('drop', async (e: DragEvent) => {
+   const file = e.dataTransfer?.files?.[0];
+   if (!file || !file.name.toLowerCase().endsWith('.gsk')) return;
+   e.preventDefault();
+   await promptAndImportGskFile(file);
 });
 
 // ── Import Peer ───────────────────────────────────────────────────────────────
@@ -195,6 +239,9 @@ export async function applyContactsState(identities: IdentityEntry[], peers: Pee
                } catch (err) {
                   alert(`Ignore update failed: ${(err as Error).message}`);
                }
+            },
+            onExport: (item: IdentityEntry) => {
+               void promptAndExportIdentity(item);
             },
             onRemove: async (item: TableItem) => {
                const iden = item as IdentityEntry;

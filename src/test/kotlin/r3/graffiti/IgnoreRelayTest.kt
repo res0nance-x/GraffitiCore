@@ -17,8 +17,8 @@ class IgnoreRelayTest {
 		val p2p = GraffitiP2P(tempDir)
 		val api = GraffitiAPI(p2p) {}
 
-		val alice = p2p.createIdentity("test-alice")
-		val bob = p2p.createIdentity("test-bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val msgKey = p2p.pkeEncrypt(TestStringContent("Hello Bob"), alice, bob.asPeer())
 
@@ -89,10 +89,10 @@ class IgnoreRelayTest {
 		val relayP2P = GraffitiP2P(relayDir, relayEnabledAtStartup = true)
 		val clientP2P = GraffitiP2P(clientDir)
 
-		val alice = serverP2P.createIdentity("server-alice")
-		val privateFriend = serverP2P.createIdentity("server-private")
+		val alice = serverP2P.createIdentity()
+		val privateFriend = serverP2P.createIdentity()
 		val relayPeer = relayP2P.serverIdentity.asPeer()
-		val clientAlice = clientP2P.createIdentity("client-alice")
+		val clientAlice = clientP2P.createIdentity()
 
 		// Create message 1 for privateFriend (to be ignored)
 		val msg1Key = serverP2P.pkeEncrypt(TestStringContent("Private content"), alice, privateFriend.asPeer())

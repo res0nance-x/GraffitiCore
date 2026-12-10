@@ -1230,14 +1230,37 @@ class GraffitiP2P(
 		}
 	}
 
-	fun createIdentity(seed: String): Identity {
-		val iden = Identity(seed)
+	fun createIdentity(persistent: Boolean = false): Identity {
+		val iden = Identity()
+		return importIdentity(iden, persistent)
+	}
+
+	fun importIdentity(iden: Identity, persistent: Boolean = false): Identity {
 		if (listIdentities().none { it.key == iden.key }) {
 			ephemeralIdentities.add(iden)
+		}
+		if (persistent) {
+			setIdentityPersistence(iden.key, true)
 		}
 		resetPeerQueryTimes()
 		syncAllConnectedNodes()
 		return listIdentities().first { it.key == iden.key }
+	}
+
+	fun exportIdentityGsk(key: IdentityKey, password: String, label: String = ""): ByteArray {
+		val iden = getIdentityByKey(key) ?: error("Identity not found for $key")
+		return r3.pke.GraffitiSecretKey.export(iden, password, label)
+	}
+
+	fun importIdentityGsk(
+		gskBytes: ByteArray,
+		password: String,
+		persistent: Boolean = false
+	): Triple<Identity, String, Boolean> {
+		val imported = r3.pke.GraffitiSecretKey.import(gskBytes, password)
+		val existed = listIdentities().any { it.key == imported.identity.key }
+		val saved = importIdentity(imported.identity, persistent)
+		return Triple(saved, imported.label, existed)
 	}
 
 	fun removeIdentity(key: IdentityKey): Boolean {

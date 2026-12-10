@@ -56,8 +56,8 @@ class MonotonicTimestampTest {
 	@Test
 	fun testPkeEncryptSetsMonotonicFileTimestamps(@TempDir tempDir: File) {
 		val p2p = GraffitiP2P(tempDir)
-		val alice = p2p.createIdentity("test-alice")
-		val bob = p2p.createIdentity("test-bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val msgCount = 10
 		val keys = mutableListOf<EncryptedMetaKey>()
@@ -84,13 +84,13 @@ class MonotonicTimestampTest {
 	@Test
 	fun testQueryOrderTimestampsPreservedEvenWhenContentArrivesOutOfOrder(@TempDir tempDir: File) {
 		val p2p = GraffitiP2P(tempDir)
-		val alice = p2p.createIdentity("query-alice")
-		val bob = p2p.createIdentity("query-bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		// Pre-create 3 messages via pkeEncrypt in a separate directory so we have valid encrypted meta
 		val tempSenderDir = File(tempDir, "sender").also { it.mkdirs() }
 		val senderP2P = GraffitiP2P(tempSenderDir)
-		val senderAlice = senderP2P.createIdentity("query-alice")
+		val senderAlice = senderP2P.createIdentity()
 
 		val createdMeta = (1..3).map { i ->
 			val encKey = senderP2P.pkeEncrypt(TestStringContent("Payload $i"), senderAlice, bob.asPeer())

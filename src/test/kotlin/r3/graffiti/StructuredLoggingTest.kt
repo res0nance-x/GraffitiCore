@@ -25,8 +25,8 @@ class StructuredLoggingTest {
 			p2pA.startTCPServer(0)
 			val portA = p2pA.serverPort!!
 
-			val alice = p2pA.createIdentity("alice-logger")
-			val bob = p2pB.createIdentity("bob-logger")
+			val alice = p2pA.createIdentity()
+			val bob = p2pB.createIdentity()
 
 			// Pre-populate peers so auth succeeds and content verification succeeds
 			p2pA.savePeer(bob.asPeer())

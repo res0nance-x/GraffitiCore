@@ -222,7 +222,8 @@ Identity
 			<main>
 				<div class="toolbar">
 					<h3>Identities</h3>
-					<button id="create-identity" style="margin-left: auto;">Create</button>
+					<button id="import-identity" style="margin-left: auto;">Import</button>
+					<button id="create-identity" style="margin-left: 0.5rem;">Create</button>
 				</div>
 				<table id="identities">
 					<thead>
@@ -650,26 +651,39 @@ Settings
 
 	<template id="tpl-identity-create">
 		<div class="dialog-field">
-			<label for="dlg-iden-seed">Seed phrase <small>(required)</small></label>
-			<div class="password-input-group">
-				<input autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-					id="dlg-iden-seed" name="seed" placeholder="Deterministic key generation" required
-					type="password">
-				<button type="button" class="password-toggle-btn" id="toggle-seed-visibility" title="Show seed phrase" aria-label="Show seed phrase">
-					<span class="material-symbols-outlined">visibility</span>
-				</button>
-			</div>
-			<small>The same seed always produces the same identity.</small>
+			<small>Creates a new cryptographically random P-521 identity. Export it as a password-protected <code>.gsk</code> file to share or back up across devices.</small>
 		</div>
-		<div class="dialog-field" style="margin-top: 0.25rem;">
-			<label class="dialog-checkbox-label">
-				<input type="checkbox" name="splitByComma" checked>
-				<span>Interpret comma-separated seeds</span>
-			</label>
-		</div>
-		<div class="dialog-field" style="margin-top: 0.25rem;">
+		<div class="dialog-field" style="margin-top: 0.5rem;">
 			<label class="dialog-checkbox-label">
 				<input type="checkbox" name="saveOnDevice">
+				<span>Save on device (Persistent)</span>
+			</label>
+		</div>
+	</template>
+
+	<template id="tpl-gsk-export">
+		<div class="dialog-field">
+			<label for="dlg-gsk-export-pass">Passphrase <small>(required)</small></label>
+			<input autocomplete="new-password" id="dlg-gsk-export-pass" name="password" placeholder="Enter passphrase to encrypt .gsk" required type="password">
+		</div>
+		<div class="dialog-field" style="margin-top: 0.5rem;">
+			<label for="dlg-gsk-export-confirm">Confirm passphrase <small>(required)</small></label>
+			<input autocomplete="new-password" id="dlg-gsk-export-confirm" name="confirmPassword" placeholder="Re-enter passphrase" required type="password">
+		</div>
+		<div class="dialog-field" style="margin-top: 0.5rem;">
+			<label for="dlg-gsk-export-label">Label <small>(optional)</small></label>
+			<input autocomplete="off" id="dlg-gsk-export-label" name="label" placeholder="e.g. Topic or device name" type="text">
+		</div>
+	</template>
+
+	<template id="tpl-gsk-import">
+		<div class="dialog-field">
+			<label for="dlg-gsk-import-pass">Passphrase <small>(required)</small></label>
+			<input autocomplete="current-password" id="dlg-gsk-import-pass" name="password" placeholder="Enter .gsk passphrase" required type="password">
+		</div>
+		<div class="dialog-field" style="margin-top: 0.5rem;">
+			<label class="dialog-checkbox-label">
+				<input type="checkbox" name="saveOnDevice" checked>
 				<span>Save on device (Persistent)</span>
 			</label>
 		</div>
@@ -749,7 +763,8 @@ Settings
 	</template>
 
 
-	<!-- Hidden file input for peer import -->
+	<!-- Hidden file inputs for identity and peer import -->
+	<input id="import-identity-file" accept=".gsk" style="display:none" type="file">
 	<input id="import-peer-file" style="display:none" type="file">
 
 

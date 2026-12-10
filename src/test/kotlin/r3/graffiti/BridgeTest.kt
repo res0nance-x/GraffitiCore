@@ -186,8 +186,8 @@ class BridgeTest {
 			assertArrayEquals(portalBytes, fetchedPortalBytes, "Portal file bytes over bridge must match exactly")
 
 			// 2. Test Large File / p2plink transfer over Bridge (200 KB > 64 KB MAXBLOCKSIZE)
-			val alice = p2pA.createIdentity("alice-bridge")
-			val bob = p2pB.createIdentity("bob-bridge")
+			val alice = p2pA.createIdentity()
+			val bob = p2pB.createIdentity()
 			p2pA.savePeer(bob.asPeer())
 			p2pB.savePeer(alice.asPeer())
 

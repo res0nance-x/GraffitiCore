@@ -13,8 +13,8 @@ class CommandQueueTest {
 	@Test
 	fun testCommandExecutionAndTimestampOrdering(@TempDir tempDir: File) {
 		val p2p = GraffitiP2P(tempDir)
-		val alice = p2p.createIdentity("alice")
-		val bob = p2p.createIdentity("bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val queue = CommandQueue(p2p, workerCount = 2)
 
@@ -70,8 +70,8 @@ class CommandQueueTest {
 	@Test
 	fun testWatermarkReflectsOldestActiveTimestamp(@TempDir tempDir: File) {
 		val p2p = GraffitiP2P(tempDir)
-		val alice = p2p.createIdentity("alice")
-		val bob = p2p.createIdentity("bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val queue = CommandQueue(p2p, workerCount = 1)
 
@@ -117,8 +117,8 @@ class CommandQueueTest {
 	@Test
 	fun testCancellationCleansUpStagedFiles(@TempDir tempDir: File) {
 		val p2p = GraffitiP2P(tempDir)
-		val alice = p2p.createIdentity("alice")
-		val bob = p2p.createIdentity("bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val queue = CommandQueue(p2p, workerCount = 1)
 

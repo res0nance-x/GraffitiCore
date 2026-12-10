@@ -22,8 +22,8 @@ class PkeEncryptionBenchmarkTest {
 	fun benchmarkPkeEncryptionPipeline(@TempDir tempDir: Path) {
 		val p2pDir = tempDir.resolve("p2p").toFile().apply { mkdirs() }
 		val p2p = GraffitiP2P(p2pDir)
-		val alice = p2p.createIdentity("Alice")
-		val bob = p2p.createIdentity("Bob")
+		val alice = p2p.createIdentity()
+		val bob = p2p.createIdentity()
 
 		val sizesMB = listOf(1, 10, 50)
 		for (sizeMB in sizesMB) {
