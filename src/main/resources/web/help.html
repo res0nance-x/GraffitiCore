@@ -19,17 +19,17 @@
 	</p>
 	<h4 id='why-we-use-topic-identities'>Why We Use Topic Identities</h4>
 	<p>In traditional public-key encryption, when you encrypt a message directly to your friend&#39;s public key, only their private key can decrypt it. As a result, you cannot read the messages you sent unless the client maintains separate, redundant local copies.</p>
-	<p>Graffiti solves this cleanly through <strong>deterministic Topic Identities</strong>:</p>
+	<p>Graffiti solves this cleanly through <strong>shared Topic Identities</strong>:</p>
 	<ul>
 		<li>
-			<p><strong>Deterministic Seeds:</strong> Identities are generated repeatably on any device using a secret &quot;seed phrase&quot; (passphrase). For example, a group of friends discussing scooters can create a shared seed phrase such as <code>&quot;sportscooters BJr93077&quot;</code>.</p>
+			<p><strong>Random Key Generation &amp; Encrypted Export (<code>.gsk</code>):</strong> Identities are generated as cryptographically random P-521 elliptic-curve key pairs rather than being derived from guessable keywords or seed phrases. To back up an identity or share a Topic Identity with others, export it as a passphrase-protected <code>.gsk</code> (Graffiti Secret Key) file.</p>
 		</li>
 		<li>
-			<p><strong>Unique Avatar &amp; Alias:</strong> Each seed generates a shared identity with an alias and a unique avatar fingerprint:</p>
+			<p><strong>Unique Avatar &amp; Alias:</strong> Each generated identity receives a human-readable alias and a unique avatar fingerprint derived from its public key:</p>
 			<p><strong>Alias:</strong> <code>evertor</code><br /><img src="evertor.svg" alt="evertor"></p>
 		</li>
 		<li>
-			<p><strong>Group Forum:</strong> Share the seed phrase out-of-band (in person, over encrypted channels, or by voice). Everyone who imports the Topic Identity can immediately participate in the forum.</p>
+			<p><strong>Group Forum:</strong> Create a new random Topic Identity, click <strong>Export</strong> to save a passphrase-protected <code>.gsk</code> file, and share the <code>.gsk</code> file and passphrase out-of-band (ideally over separate channels or in person). Everyone who imports the <code>.gsk</code> file can immediately participate in the forum.</p>
 		</li>
 		<li>
 			<p><strong>Readable Sent History:</strong> Because you hold the topic key, you can decrypt and read all messages in the topic&mdash;including your own sent messages.</p>
@@ -41,7 +41,7 @@
 			<p><strong>Clear Authorship:</strong> Messages sent to a topic are digitally signed by your personal sender identity. Friends always recognize who wrote each message by your unique personal alias and avatar.</p>
 		</li>
 		<li>
-			<p><strong>Private Conversations:</strong> For 1-on-1 chats, you can either share a private two-person topic seed or send directly to your friend&#39;s Peer public key.</p>
+			<p><strong>Private Conversations:</strong> For 1-on-1 chats, you can either share a private two-person Topic Identity (<code>.gsk</code>) or exchange public-key Peer files to send directly to your friend&#39;s Peer public key.</p>
 		</li>
 	</ul>
 
@@ -164,10 +164,16 @@
 	</ul>
 
 	<h3 id='the-identity-tab-personal-keys-topic-keys--peers'>The Identity Tab (Personal Keys, Topic Keys &amp; Peers)</h3>
-	<p>Accounts in Graffiti are called <strong>Identities</strong>. The <strong>ID</strong> tab is where you create, import, and manage personal author identities, shared topic identities, and direct peer contacts.</p>
+	<p>Accounts in Graffiti are called <strong>Identities</strong>. The <strong>ID</strong> tab is where you create, export, import, and manage personal author identities, shared topic identities, and direct peer contacts.</p>
 	<ul>
 		<li>
-			<p><strong>Seed Phrases:</strong> Identities are generated deterministically from a secret seed phrase (passphrase). This seed functions like a master cryptographic key. Anyone who learns or guesses your seed phrase can read your messages and impersonate that identity. Always use long, unique, unguessable seed phrases for private communications.</p>
+			<p><strong>Creating Identities (Random P-521 Keys):</strong> Clicking <strong>Create</strong> generates a new cryptographically random P-521 elliptic-curve identity. Because identities are no longer derived from keywords or seed phrases, they cannot be guessed or recreated from memory if deleted.</p>
+		</li>
+		<li>
+			<p><strong>Exporting Identities (<code>.gsk</code> Backup &amp; Sharing):</strong> Click <strong>Export</strong> on any identity row to save a password-protected <code>.gsk</code> (Graffiti Secret Key) file encrypted with AES-256-GCM and PBKDF2-HMAC-SHA256. You must enter and confirm a passphrase and may optionally add a label (e.g., topic or device name). Anyone with both the <code>.gsk</code> file and its passphrase can read messages for and sign messages as that identity, so protect both carefully. Always export a <code>.gsk</code> backup of important identities before removing them or moving devices.</p>
+		</li>
+		<li>
+			<p><strong>Importing Identities (<code>.gsk</code>):</strong> Restore a backup or join a shared topic by importing a <code>.gsk</code> file and entering its passphrase&mdash;either via the <strong>Import</strong> button in the <strong>Identities</strong> toolbar, by dragging and dropping a <code>.gsk</code> file onto the <strong>ID</strong> tab or <strong>Messages</strong> timeline (desktop), or by opening or sharing a <code>.gsk</code> file into Graffiti from a file manager or another app (Android). Choose whether to save the imported identity persistently on the device or keep it ephemeral for the current session.</p>
 		</li>
 		<li>
 			<p><strong>Aliases vs. Avatars:</strong> Each identity has:</p>
@@ -179,18 +185,27 @@
 		<li>
 			<p><strong>Saved vs. Ephemeral Identities:</strong></p>
 			<ul>
-				<li><em>Saved to Disk:</em> Stored locally in encrypted app storage for everyday convenience across restarts.</li>
-				<li><em>Ephemeral:</em> Held strictly in volatile memory and wiped as soon as Graffiti is closed. This provides maximum operational security for sensitive conversations, though you will need to re-enter your seed phrase the next time you open the app. You can mix and match saved and ephemeral identities on the same node.</li>
+				<li><em>Saved to Disk (<code>Saved</code>):</em> Stored locally in encrypted app storage for everyday convenience across restarts. You can toggle persistence anytime using <strong>Save</strong> or <strong>Make Ephemeral</strong>.</li>
+				<li><em>Ephemeral (<code>Session</code>):</em> Held strictly in volatile memory and wiped as soon as Graffiti is closed. This provides maximum operational security for sensitive conversations&mdash;just export a <code>.gsk</code> file first so you can re-import the identity on future launches. You can mix and match saved and ephemeral identities on the same node.</li>
 			</ul>
 		</li>
 	</ul>
 
 	<h3 id='peers-friends--assisted-relaying'>Peers (Friends &amp; Assisted Relaying)</h3>
-	<p>Located directly below the identities table in the <strong>ID</strong> tab, the <strong>Peers</strong> section manages the public keys of your friends and contacts without needing their seed phrases.</p>
-	<p>Because of Graffiti&#39;s topic identity model, you may not always need to manage individual peers. However, importing a friend&#39;s public key provides two important capabilities:</p>
+	<p>Located directly below the identities table in the <strong>ID</strong> tab, the <strong>Peers</strong> section manages the public keys of your friends and contacts without sharing any private keys or <code>.gsk</code> files.</p>
+	<ul>
+		<li>
+			<p><strong>Exporting a Peer Public Key:</strong> To share your own public key safely, click <strong>Add to Peers</strong> on your identity in the <strong>Identities</strong> table to place its public key in the <strong>Peers</strong> list, then click <strong>Export</strong> on that peer entry (or any peer entry) to save its public-key file. Peer files contain only the public key, require no passphrase, and cannot be used to decrypt your messages or impersonate you.</p>
+		</li>
+		<li>
+			<p><strong>Importing a Peer Public Key:</strong> Click <strong>Import</strong> in the <strong>Peers</strong> toolbar and select a friend&#39;s exported peer file.</p>
+		</li>
+	</ul>
+	<p>Because of Graffiti&#39;s topic identity model, you may not always need to manage individual peers. However, importing a friend&#39;s public key provides three important capabilities:</p>
 	<ol>
 		<li><strong>Direct One-on-One Messaging:</strong> You can address messages directly to your friend&#39;s public key. The message is encrypted so that only their private key can read it (meaning you will not be able to read your sent copies).</li>
 		<li><strong>Peer-Assisted Caching:</strong> Even when you are not running in full Relay mode, your node will automatically request and cache messages on behalf of any Peers you hold whenever you synchronize with relays or peers. When you later connect with your friend, your node automatically serves those cached messages to them.</li>
+		<li><strong>Whitelist Filtering:</strong> Enable the <strong>Whitelist Only</strong> checkbox in the <strong>Peers</strong> toolbar to accept messages only from known peers in your list.</li>
 	</ol>
 
 	<h3 id='the-settings-tab-appearance--storage'>The Settings Tab (Appearance, Storage &amp; System)</h3>
