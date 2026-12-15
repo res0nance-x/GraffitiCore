@@ -32,6 +32,7 @@ class CommandQueue(
 	private val activeCommandTimestamps = ConcurrentHashMap<String, Long>()
 
 	var onCommandUpdated: ((Command) -> Unit)? = null
+	var onMessageCreated: ((EncryptedMetaKey) -> Unit)? = null
 
 	init {
 		p2p.activeWatermarkSupplier = { watermark() }
@@ -160,6 +161,7 @@ class CommandQueue(
 			}
 
 			p2p.pushNewMessage(encKey)
+			onMessageCreated?.invoke(encKey)
 			command.resultKey = encKey
 			command.status = CommandStatus.COMPLETED
 			command.progress = 100

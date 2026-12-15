@@ -38,6 +38,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 	}
 
 	val commandQueue = CommandQueue(p2p, stateManager)
+	val eventHub = ApiEventHub()
 
 	init {
 		stateManager.activeCommandsSupplier = { commandQueue.listActive() }
@@ -47,6 +48,9 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 					.put("event", "command_updated")
 					.put("command", cmd.toJson())
 			)
+		}
+		commandQueue.onMessageCreated = { key ->
+			emitMessageEvent(key, local = true)
 		}
 
 		// Wire up p2p event callbacks — p2p is always ready at construction.
@@ -62,8 +66,9 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		p2p.addOnTransferStateChangedListener { _ ->
 			stateManager.onTransferChanged()
 		}
-		p2p.addOnMessageReceivedListener { _ ->
+		p2p.addOnMessageReceivedListener { key ->
 			stateManager.onMessagesChanged()
+			emitMessageEvent(key, local = false)
 		}
 		p2p.addOnPeerReceivedListener { _ ->
 			stateManager.onPeersChanged()
@@ -115,7 +120,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			"/api/peer/export" -> exportPeer(header)
 			"/api/peer/import" -> content?.let { importPeer(header, it) }
 			"/api/peer/remove" -> removePeer(header)
-			"/api/messages" -> listMessages()
+			"/api/messages" -> listMessages(header)
 			"/api/messages/export" -> exportMessages(header)
 			"/api/messages/import" -> importMessages(content)
 			"/api/message/meta" -> getMessageMeta(header, content)
@@ -126,7 +131,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			"/api/content/ignore" -> ignoreMessage(header)
 			"/api/message/forward" -> forwardMessage(header)
 			"/api/message/send/text" -> content?.let { sendTextMessage(header, it) }
-			"/api/message/send/file" -> content?.let { sendFileMessage(header, it) }
+			"/api/message/send/file" -> sendFileMessage(header, content)
 			"/api/message/download" -> downloadMessage(header)
 			"/api/p2plink/download" -> downloadMessage(header)
 			"/api/content" -> getContent(header)
@@ -539,6 +544,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 				recipientPeer = peer
 			)
 			p2p.pushNewMessage(encKey)
+			emitMessageEvent(encKey, local = true)
 			stateManager.onMessagesChanged()
 			return ok { put("key", encKey.toString()) }
 		} catch (e: Exception) {
@@ -593,7 +599,12 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		val iden = p2p.createIdentity(persistent = persistent)
 		stateManager.onIdentitiesChanged()
 		stateManager.onMessagesChanged()
-		return ok { put("name", iden.key.name).put("key", iden.key) }
+		return ok {
+			put("name", iden.key.name)
+			put("key", iden.key.toString())
+			put("peerKey", iden.asPeer().key.toString())
+			put("persistent", persistent)
+		}
 	}
 
 	private fun exportIdentity(header: JSONObject, content: Content?): Content {
@@ -732,7 +743,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		}
 		p2p.savePeer(peer)
 		stateManager.onPeersChanged()
-		return ok { put("name", peer.key.name).put("key", peer.key) }
+		return ok { put("name", peer.key.name).put("key", peer.key.toString()) }
 	}
 
 	/** POST param: {@code key} (PeerKey as string) */
@@ -779,8 +790,55 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			.put("ignored", p2p.isContentIgnored(eMeta.key))
 	}
 
-	private fun listMessages(): Content {
+	private fun emitMessageEvent(key: EncryptedMetaKey, local: Boolean) {
+		val eMeta = p2p.getMetaByKey(key) ?: return
+		if (p2p.getIdentityByKey(eMeta.recipient) == null) return
+		val fileTime = p2p.getMetaTimeByKey(key) ?: System.currentTimeMillis()
+		val hasContent = p2p.hasContent(key)
+		val obj = JSONObject()
+			.put("event", "message_received")
+			.put("key", key.toString())
+			.put("author", eMeta.author.name)
+			.put("authorKey", eMeta.author.toString())
+			.put("recipient", eMeta.recipient.name)
+			.put("recipientKey", eMeta.recipient.toString())
+			.put("fileTime", fileTime)
+			.put("hasContent", hasContent)
+			.put("ignored", p2p.isContentIgnored(key))
+			.put("local", local)
+		val meta = p2p.getDecryptedMeta(key)?.first
+		if (meta != null) {
+			obj.put("name", meta.name)
+				.put("size", meta.length)
+				.put("type", meta.type)
+				.put("created", meta.created)
+		}
+		eventHub.publishMessageReceived(obj)
+	}
+
+	private fun paramOrHeader(header: JSONObject, vararg names: String): String? {
+		val param = header.optJSONObject("param")
+		for (name in names) {
+			val fromParam = param?.optString(name, "")?.takeIf { it.isNotEmpty() }
+			if (fromParam != null) return fromParam
+		}
+		for (name in names) {
+			val fromHeader = header.optString(name, "").takeIf { it.isNotEmpty() }
+			if (fromHeader != null) return fromHeader
+		}
+		return null
+	}
+
+	private fun listMessages(header: JSONObject = JSONObject()): Content {
 		val identities = p2p.listIdentities().associateBy { it.key }
+		val recipientFilter = paramOrHeader(header, "recipient", "topic")
+			?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+		val authorFilter = paramOrHeader(header, "author")
+			?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+		val since = paramOrHeader(header, "since")?.toLongOrNull()
+		val onlyWithContent = paramOrHeader(header, "hasContent")?.equals("true", ignoreCase = true) == true
+		val includeMeta = paramOrHeader(header, "includeMeta")?.equals("true", ignoreCase = true) == true
+		val limit = paramOrHeader(header, "limit")?.toIntOrNull()?.takeIf { it > 0 }
 
 		data class Entry(val fileTime: Long, val key: EncryptedMetaKey, val json: JSONObject)
 
@@ -789,7 +847,12 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			try {
 				val key = eMeta.key
 				if (identities[eMeta.recipient] == null) return@forEach
+				if (recipientFilter != null && eMeta.recipient.toString() !in recipientFilter) return@forEach
+				if (authorFilter != null && eMeta.author.toString() !in authorFilter) return@forEach
 				val fileTime = p2p.getMetaTimeByKey(key) ?: System.currentTimeMillis()
+				if (since != null && fileTime <= since) return@forEach
+				val hasContent = p2p.hasContent(key)
+				if (onlyWithContent && !hasContent) return@forEach
 				val obj = JSONObject()
 					.put("key", key.toString())
 					.put("author", eMeta.author.name)
@@ -797,13 +860,25 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 					.put("recipient", eMeta.recipient.name)
 					.put("recipientKey", eMeta.recipient.toString())
 					.put("fileTime", fileTime)
-					.put("hasContent", p2p.hasContent(key))
+					.put("hasContent", hasContent)
 					.put("ignored", p2p.isContentIgnored(key))
+				if (includeMeta) {
+					val meta = p2p.getDecryptedMeta(key)?.first
+					if (meta != null) {
+						obj.put("name", meta.name)
+							.put("size", meta.length)
+							.put("type", meta.type)
+							.put("created", meta.created)
+					}
+				}
 				entries.add(Entry(fileTime, key, obj))
 			} catch (_: Exception) {
 			}
 		}
-		val sortedEntries = entries.sortedBy { it.fileTime }
+		var sortedEntries = entries.sortedBy { it.fileTime }
+		if (limit != null && sortedEntries.size > limit) {
+			sortedEntries = if (since != null) sortedEntries.take(limit) else sortedEntries.takeLast(limit)
+		}
 		p2p.triggerMetaWarmup(sortedEntries.asReversed().map { it.key })
 
 		val arr = JSONArray()
@@ -1153,6 +1228,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		try {
 			val encKey = p2p.pkeEncrypt(wrappedContent, iden, peer)
 			p2p.pushNewMessage(encKey)
+			emitMessageEvent(encKey, local = true)
 			stateManager.onMessagesChanged()
 			return ok { put("key", encKey.toString()) }
 		} finally {
@@ -1209,6 +1285,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		try {
 			val encKey = p2p.pkeEncrypt(textContent, iden, peer)
 			p2p.pushNewMessage(encKey)
+			emitMessageEvent(encKey, local = true)
 			stateManager.onMessagesChanged()
 			return ok { put("key", encKey.toString()) }
 		} finally {
@@ -1217,15 +1294,25 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 	}
 
 	private fun sendFileMessage(header: JSONObject, content: Content?): Content {
-		if (content == null) return err("No file content provided")
+		val paramFile = header.optJSONObject("param")?.optString("file")?.takeIf { it.isNotEmpty() }
+		val originalName = if (paramFile != null) {
+			paramFile
+		} else {
+			val headerFile = header.optString("file").takeIf { it.isNotEmpty() } ?: "file"
+			try {
+				URLDecoder.decode(headerFile, "UTF-8")
+			} catch (_: Exception) {
+				headerFile
+			}
+		}
+		val method = header.optString("method", "")
+		val effectiveContent = content ?: if (method.equals("POST", ignoreCase = true) || method.equals("PUT", ignoreCase = true)) {
+			BinaryContent(ByteArray(0), originalName, originalName.substringAfterLast('.', "").lowercase())
+		} else {
+			return err("No file content provided")
+		}
 		val keys = resolveSendKeys(header) ?: return err("Select a sender and recipient first")
 		val (idenKey, peerKey) = keys
-		val fileParam = header.optString("file").takeIf { it.isNotEmpty() } ?: "file"
-		val originalName = try {
-			URLDecoder.decode(fileParam, "UTF-8")
-		} catch (_: Exception) {
-			fileParam
-		}
 		val iden = p2p.getIdentityByKey(idenKey) ?: return err("No identity found for $idenKey")
 		val peer = p2p.getPeerByKey(peerKey) ?: p2p.getIdentityByKey(IdentityKey(peerKey.arr))?.asPeer() ?: return err("No peer found for $peerKey")
 		val isAsync = header.optBoolean("async", false) || header.optString("async") == "true"
@@ -1233,7 +1320,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			val stagedFile = File(p2p.tmpDir, "upload_${UUID.randomUUID()}.tmp")
 			try {
 				stagedFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { out ->
-					content.createInputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { inp ->
+					effectiveContent.createInputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { inp ->
 						inp.copyTo(out, DEFAULT_COPY_BUFFER_SIZE)
 					}
 				}
@@ -1256,7 +1343,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			}
 		}
 
-		val wrappedContent = MutableMetaDataContent(content).apply {
+		val wrappedContent = MutableMetaDataContent(effectiveContent).apply {
 			path = originalName
 			ext = originalName.substringAfterLast('.', "").lowercase()
 		}
@@ -1264,6 +1351,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		try {
 			val encKey = p2p.pkeEncrypt(wrappedContent, iden, peer)
 			p2p.pushNewMessage(encKey)
+			emitMessageEvent(encKey, local = true)
 			stateManager.onMessagesChanged()
 			return ok { put("key", encKey.toString()) }
 		} finally {
