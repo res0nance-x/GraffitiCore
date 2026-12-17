@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Portable, single-file, zero-external-dependency Kotlin client for the Graffiti local HTTP + WebSocket API.
+ * Portable, zero-external-dependency Kotlin client for the Graffiti local HTTP + WebSocket API.
  *
  * Compatible with JVM (Java 11+) and Android (API 21+). Uses only standard `java.*` and `kotlin.*` APIs so
  * this file can be copied directly into standalone Kotlin programs or extensions.
@@ -486,10 +486,10 @@ class GraffitiClient(
 		)
 	}
 
-	fun sendFile(
+	fun sendContent(
 		identityKey: String,
 		peerKey: String,
-		fileName: String,
+		name: String,
 		data: ByteArray,
 		contentType: String = "application/octet-stream",
 		async: Boolean = false
@@ -497,7 +497,7 @@ class GraffitiClient(
 		val query = LinkedHashMap<String, String?>()
 		query["identityKey"] = identityKey
 		query["peerKey"] = peerKey
-		query["file"] = fileName
+		query["file"] = name
 		if (async) query["async"] = "true"
 
 		val res = requestJson(
@@ -514,11 +514,11 @@ class GraffitiClient(
 		)
 	}
 
-	fun sendFile(
+	fun sendContent(
 		identityKey: String,
 		peerKey: String,
 		file: File,
-		fileName: String = file.name,
+		name: String = file.name,
 		contentType: String = "application/octet-stream",
 		async: Boolean = false
 	): SendResult {
@@ -528,7 +528,7 @@ class GraffitiClient(
 		val query = LinkedHashMap<String, String?>()
 		query["identityKey"] = identityKey
 		query["peerKey"] = peerKey
-		query["file"] = fileName
+		query["file"] = name
 		if (async) query["async"] = "true"
 
 		val length = file.length()
@@ -558,20 +558,20 @@ class GraffitiClient(
 		)
 	}
 
-	fun sendFile(
+	fun sendContent(
 		identityKey: String,
 		peerKey: String,
-		fileName: String,
+		name: String,
 		input: InputStream,
 		contentLength: Long = -1L,
 		contentType: String = "application/octet-stream",
 		async: Boolean = false
 	): SendResult {
 		if (contentLength < 0L) {
-			return sendFile(
+			return sendContent(
 				identityKey = identityKey,
 				peerKey = peerKey,
-				fileName = fileName,
+				name = name,
 				data = input.readBytes(),
 				contentType = contentType,
 				async = async
@@ -581,7 +581,7 @@ class GraffitiClient(
 		val query = LinkedHashMap<String, String?>()
 		query["identityKey"] = identityKey
 		query["peerKey"] = peerKey
-		query["file"] = fileName
+		query["file"] = name
 		if (async) query["async"] = "true"
 
 		val raw = executeStreaming(
@@ -1162,7 +1162,7 @@ private class MinimalWebSocket private constructor(
 				payloadLen = len
 			}
 
-			if (payloadLen < 0L || payloadLen > MAX_FRAME_BYTES) {
+			if (payloadLen !in 0L..MAX_FRAME_BYTES) {
 				throw IOException("WebSocket frame too large: $payloadLen")
 			}
 

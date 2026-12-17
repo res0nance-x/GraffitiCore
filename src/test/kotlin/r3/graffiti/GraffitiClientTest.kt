@@ -201,12 +201,12 @@ class GraffitiClientTest {
 			// sendFile (ByteArray) with special chars in filename
 			val specialFileName = "a+b (1) \u2603.txt"
 			val bytePayload = "binary-\u0000-payload-123".toByteArray(Charsets.UTF_8)
-			val fileSend = client.sendFile(sender.key, topicA.peerKey, specialFileName, bytePayload, "text/plain")
+			val fileSend = client.sendContent(sender.key, topicA.peerKey, specialFileName, bytePayload, "text/plain")
 			val fileKey = fileSend.key!!
 			assertArrayEquals(bytePayload, client.downloadContent(fileKey).bytes)
 
 			// sendFile (0-byte)
-			val zeroSend = client.sendFile(sender.key, topicA.peerKey, "empty.bin", ByteArray(0))
+			val zeroSend = client.sendContent(sender.key, topicA.peerKey, "empty.bin", ByteArray(0))
 			val zeroKey = zeroSend.key!!
 			assertEquals(0, client.downloadContent(zeroKey).bytes.size)
 
@@ -214,7 +214,7 @@ class GraffitiClientTest {
 			val srcFile = File(tempDir, "upload-source.bin")
 			val largeBytes = ByteArray(128 * 1024) { idx -> (idx * 31).toByte() }
 			srcFile.writeBytes(largeBytes)
-			val streamedFileKey = client.sendFile(sender.key, topicA.peerKey, srcFile).key!!
+			val streamedFileKey = client.sendContent(sender.key, topicA.peerKey, srcFile).key!!
 
 			val dstFile = File(tempDir, "nested/downloaded-source.bin")
 			val dlStreamRes = client.downloadContentTo(streamedFileKey, dstFile)
@@ -223,20 +223,20 @@ class GraffitiClientTest {
 
 			// sendFile (InputStream with known length and unknown length)
 			val knownStreamBytes = "known-stream-content".toByteArray(Charsets.UTF_8)
-			val knownKey = client.sendFile(
+			val knownKey = client.sendContent(
 				identityKey = sender.key,
 				peerKey = topicA.peerKey,
-				fileName = "known.txt",
+				name = "known.txt",
 				input = ByteArrayInputStream(knownStreamBytes),
 				contentLength = knownStreamBytes.size.toLong()
 			).key!!
 			assertArrayEquals(knownStreamBytes, client.downloadContent(knownKey).bytes)
 
 			val unknownStreamBytes = "unknown-stream-content".toByteArray(Charsets.UTF_8)
-			val unknownKey = client.sendFile(
+			val unknownKey = client.sendContent(
 				identityKey = sender.key,
 				peerKey = topicA.peerKey,
-				fileName = "unknown.txt",
+				name = "unknown.txt",
 				input = ByteArrayInputStream(unknownStreamBytes),
 				contentLength = -1L
 			).key!!
@@ -329,7 +329,7 @@ class GraffitiClientTest {
 			client.sendText(sender.key, topicB.peerKey, "ignored by A")
 
 			// Message to topicA MUST reach subA
-			val sentA = client.sendFile(sender.key, topicA.peerKey, "hello.txt", "hi-a".toByteArray())
+			val sentA = client.sendContent(sender.key, topicA.peerKey, "hello.txt", "hi-a".toByteArray())
 			val msgEvt = pollMatching(eventsA) { it is GraffitiEvent.MessageReceived } as GraffitiEvent.MessageReceived
 			assertEquals(sentA.key, msgEvt.key)
 			assertEquals(topicA.key, msgEvt.recipientKey)
