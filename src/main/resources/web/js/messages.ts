@@ -841,18 +841,20 @@ function formatSize(bytes: number | null | undefined): string {
 }
 
 // ── Media type classification ──────────────────────────────────────────────────
-const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'avif', 'gif', 'bmp', 'webp', 'svg']);
-const textExtensions = new Set(['txt', 'text', 'md', 'markdown', 'log', 'json', 'xml', 'csv']);
-const audioExtensions = new Set(['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a']);
+const imageExtensions = new Set(['png', 'apng', 'jpg', 'jpeg', 'avif', 'gif', 'bmp', 'webp', 'svg']);
+const textExtensions = new Set(['txt', 'text', 'md', 'markdown', 'log', 'json', 'xml', 'csv', 'css', 'js', 'ts', 'kt', 'java', 'py', 'c', 'cpp', 'h', 'sh', 'yaml', 'yml']);
+const markdownExtensions = new Set(['txt', 'text', 'md', 'markdown']);
+const audioExtensions = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'aac', 'm4a', 'm4b', 'weba']);
 const videoExtensions = new Set(['mp4', 'webm', 'mkv', 'avi', 'mov']);
 const htmlExtensions = new Set(['html', 'htm']);
 
 const isImage = (t?: string) => Boolean(t && imageExtensions.has(t.toLowerCase()));
 const isText = (t?: string) => Boolean(t && textExtensions.has(t.toLowerCase()));
+const shouldRenderMarkdown = (t?: string) => Boolean(t && markdownExtensions.has(t.toLowerCase()));
 const isAudio = (t?: string) => Boolean(t && audioExtensions.has(t.toLowerCase()));
 const isVideo = (t?: string) => Boolean(t && videoExtensions.has(t.toLowerCase()));
 const isHtml = (t?: string) => Boolean(t && htmlExtensions.has(t.toLowerCase()));
-const packExtensions = new Set(['pack', 'epack', 'mhtml', 'mht', 'zip']);
+const packExtensions = new Set(['pack', 'epack', 'mhtml', 'mht', 'zip', 'cbz']);
 export const isPackFile = (name?: string, type?: string) => {
    if (type && packExtensions.has(type.toLowerCase())) return true;
    if (!name) return false;
@@ -1381,10 +1383,16 @@ function createMessageElement(msg: MessageData): HTMLElement | null {
    } else if (isText(msg.type)) {
       const pre = el.querySelector<HTMLPreElement>('.msg-text-content');
       if (pre) {
+         const useMarkdown = shouldRenderMarkdown(msg.type);
          const renderText = (t: string) => {
             const isTruncated = (msg.size && msg.size > 1024 + 100) || t.length > (1024 + 100);
             if (isTruncated) {
-               pre.innerHTML = renderMarkdown(t.slice(0, 1024) + '…');
+               const preview = t.slice(0, 1024) + '…';
+               if (useMarkdown) {
+                  pre.innerHTML = renderMarkdown(preview);
+               } else {
+                  pre.textContent = preview;
+               }
                let viewBtn = el.querySelector<HTMLButtonElement>('.btn-view-text');
                if (!viewBtn) {
                   viewBtn = document.createElement('button');
@@ -1405,7 +1413,11 @@ function createMessageElement(msg: MessageData): HTMLElement | null {
                   openFullContentViewer(msg, t);
                };
             } else {
-               pre.innerHTML = renderMarkdown(t);
+               if (useMarkdown) {
+                  pre.innerHTML = renderMarkdown(t);
+               } else {
+                  pre.textContent = t;
+               }
                const existingBtn = el.querySelector('.btn-view-text');
                if (existingBtn) existingBtn.remove();
             }
@@ -2847,14 +2859,19 @@ export function openFullContentViewer(msg: MessageData, fullText?: string): void
    } else if (isText(msg.type)) {
       if (textContainer) textContainer.style.display = '';
       const textPre = document.getElementById('view-content-text');
-      isRawTextView = false;
+      const useMarkdown = shouldRenderMarkdown(msg.type);
+      isRawTextView = !useMarkdown;
       const rawBtn = document.getElementById('btn-text-toggle-raw');
-      if (rawBtn) rawBtn.classList.remove('is-active');
+      if (rawBtn) rawBtn.classList.toggle('is-active', isRawTextView);
       if (textPre) {
          textPre.style.fontSize = `${currentTextFontSizePercent}%`;
          const render = (t: string) => {
             currentRawText = t;
-            textPre.innerHTML = renderMarkdown(t);
+            if (isRawTextView) {
+               textPre.textContent = t;
+            } else {
+               textPre.innerHTML = renderMarkdown(t);
+            }
          };
 
          if (fullText !== undefined && fullText !== '') {
@@ -2915,6 +2932,44 @@ function sanitizeUrl(url: string): string {
    return '#';
 }
 
+export interface MarkdownRenderOptions {
+   mode?: 'message' | 'pack';
+   basePath?: string;
+}
+
+function resolvePackImagePath(basePath: string | undefined, relPath: string): string | null {
+   const raw = relPath.trim().replace(/\\/g, '/');
+   if (!raw) return null;
+   const withoutHashQuery = raw.split(/[?#]/)[0];
+   if (!withoutHashQuery) return null;
+   // Reject URI schemes and Windows drive letters
+   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(withoutHashQuery)) return null;
+
+   const baseDirParts = (!withoutHashQuery.startsWith('/') && basePath)
+      ? basePath.replace(/\\/g, '/').replace(/^\/+/, '').split('/').slice(0, -1)
+      : [];
+
+   const relParts = withoutHashQuery.replace(/^\/+/, '').split('/');
+   const resolved: string[] = [...baseDirParts];
+   for (const rawSeg of relParts) {
+      if (!rawSeg || rawSeg === '.') continue;
+      if (rawSeg === '..') {
+         if (resolved.length === 0) return null;
+         resolved.pop();
+      } else {
+         let seg = rawSeg;
+         try {
+            seg = decodeURIComponent(rawSeg);
+         } catch {
+            // keep literal segment if malformed percent-encoding
+         }
+         resolved.push(seg);
+      }
+   }
+   if (resolved.length === 0) return null;
+   return '/' + resolved.map(s => encodeURIComponent(s)).join('/');
+}
+
 function inlineFormat(text: string): string {
    // Bold & Italic (Asterisks & Underscores)
    // Triple: ***bold-italic*** or ___bold-italic___
@@ -2929,36 +2984,171 @@ function inlineFormat(text: string): string {
       .replace(/(^|[^\w])_([^_]+)_(?=[^\w]|$)/g, '$1<em>$2</em>')
       // Strikethrough: ~~text~~
       .replace(/~~([^~]+)~~/g, '<del>$1</del>');
-
 }
 
-export function renderMarkdown(raw: string): string {
+function splitTableRow(line: string): string[] {
+   let trimmed = line.trim();
+   if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+   if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+   return trimmed.split('|').map(cell => cell.trim());
+}
+
+function parseTableDelimiter(line: string): Array<'left' | 'center' | 'right' | ''> | null {
+   const trimmed = line.trim();
+   if (!trimmed.includes('-')) return null;
+   if (!/^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$/.test(trimmed)) return null;
+   if (!trimmed.includes('|') && !/^\s*:?-{3,}:?\s*$/.test(trimmed)) return null;
+   const cells = splitTableRow(trimmed);
+   if (cells.length === 0) return null;
+   return cells.map(c => {
+      const left = c.startsWith(':');
+      const right = c.endsWith(':');
+      if (left && right) return 'center';
+      if (right) return 'right';
+      if (left) return 'left';
+      return '';
+   });
+}
+
+function isHorizontalRule(line: string): boolean {
+   const t = line.trim();
+   return /^(?:(\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/.test(t);
+}
+
+export function renderMarkdown(raw: string, options: MarkdownRenderOptions = {}): string {
    if (!raw) return '';
+
+   const mode = options.mode || 'message';
+   const basePath = options.basePath;
 
    // Normalize carriage returns (\r\n and \r -> \n)
    const cleanRaw = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
-   // 1. Stash code blocks and inline code BEFORE general escaping and block processing
+   // 1. Stash code blocks, inline code, escapes, images, and raw URLs BEFORE escaping and block parsing
    const codeBlocks: string[] = [];
    const inlineCodes: string[] = [];
+   const escapes: string[] = [];
+   const images: string[] = [];
    const rawUrls: string[] = [];
 
-   // Fenced code blocks with optional language
-   let text = cleanRaw.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_m, lang, code) => {
-      const idx = codeBlocks.length;
-      const langClass = lang ? ` class="language-${escHtml(lang)}"` : '';
-      codeBlocks.push(`<pre class="msg-code-block"><code${langClass}>${escHtml(code.replace(/\n$/, ''))}</code></pre>`);
-      return `\n\n@@@CODE_BLOCK_${idx}@@@\n\n`;
-   });
+   const restoreInline = (html: string): string => {
+      return html
+         .replace(/@@@IMG_(\d+)@@@/g, (_m, idx) => images[Number(idx)] || '')
+         .replace(/@@@RAWURL_(\d+)@@@/g, (_m, idx) => rawUrls[Number(idx)] || '')
+         .replace(/@@@INLINE_CODE_(\d+)@@@/g, (_m, idx) => inlineCodes[Number(idx)] || '')
+         .replace(/@@@ESC_(\d+)@@@/g, (_m, idx) => escapes[Number(idx)] || '');
+   };
 
-   // Inline code
-   text = text.replace(/`([^`\n]+)`/g, (_m, code) => {
+   // Fenced code blocks (``` or ~~~), line-by-line so unclosed fences (e.g. truncated previews) close cleanly at EOF
+   const rawLines = cleanRaw.split('\n');
+   const preprocessedLines: string[] = [];
+   let inFence = false;
+   let fenceChar = '';
+   let fenceLen = 0;
+   let fenceIndent = 0;
+   let fenceLang = '';
+   let fenceBuf: string[] = [];
+
+   const flushFence = () => {
+      const idx = codeBlocks.length;
+      const langClass = fenceLang ? ` class="language-${escHtml(fenceLang)}"` : '';
+      codeBlocks.push(`<pre class="msg-code-block"><code${langClass}>${escHtml(fenceBuf.join('\n'))}</code></pre>`);
+      preprocessedLines.push('');
+      preprocessedLines.push(`@@@CODE_BLOCK_${idx}@@@`);
+      preprocessedLines.push('');
+      inFence = false;
+      fenceChar = '';
+      fenceLen = 0;
+      fenceIndent = 0;
+      fenceLang = '';
+      fenceBuf = [];
+   };
+
+   for (const line of rawLines) {
+      if (!inFence) {
+         const openMatch = line.match(/^( *)(`{3,}|~{3,})([a-zA-Z0-9_+-]*)[^\n]*$/);
+         if (openMatch && !openMatch[3].includes('`')) {
+            const rest = line.slice(openMatch[1].length + openMatch[2].length);
+            // CommonMark: backtick fence info string cannot contain backticks
+            if (openMatch[2][0] === '`' && rest.includes('`')) {
+               preprocessedLines.push(line);
+               continue;
+            }
+            inFence = true;
+            fenceIndent = openMatch[1].length;
+            fenceChar = openMatch[2][0];
+            fenceLen = openMatch[2].length;
+            fenceLang = openMatch[3] || '';
+            fenceBuf = [];
+            continue;
+         }
+         preprocessedLines.push(line);
+      } else {
+         const closeRegex = new RegExp(`^ *${fenceChar}{${fenceLen},}\\s*$`);
+         if (closeRegex.test(line)) {
+            flushFence();
+         } else {
+            const stripped = fenceIndent > 0 ? line.replace(new RegExp(`^ {0,${fenceIndent}}`), '') : line;
+            fenceBuf.push(stripped);
+         }
+      }
+   }
+   if (inFence) {
+      flushFence();
+   }
+
+   let text = preprocessedLines.join('\n');
+
+   // Inline code (supports single or multi-backtick spans)
+   text = text.replace(/(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/g, (_m, _ticks, code) => {
       const idx = inlineCodes.length;
       inlineCodes.push(`<code>${escHtml(code)}</code>`);
       return `@@@INLINE_CODE_${idx}@@@`;
    });
 
-   // Raw URLs (full links only, no separate label & URL format)
+   // Backslash escapes (outside code blocks and inline code)
+   text = text.replace(/\\([\\`*_{}\[\]()#+\-.!~|>])/g, (_m, ch) => {
+      const idx = escapes.length;
+      escapes.push(escHtml(ch));
+      return `@@@ESC_${idx}@@@`;
+   });
+
+   // Markdown images ![alt](url) — stashed before raw URLs so URLs inside parens aren't double-matched.
+   // External images never emit <img>; they become gated external links showing the real URL.
+   // Relative images emit <img> in pack mode and a plain placeholder in message mode.
+   const imageRegex = /!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^\s()]+|\([^\s()]*\))+))(?:\s+"[^"]*")?\)/g;
+   text = text.replace(imageRegex, (_m, alt: string, angleTarget: string | undefined, rawTarget: string | undefined) => {
+      const idx = images.length;
+      const target = (angleTarget || rawTarget || '').trim();
+      const altTrim = alt.trim();
+
+      if (/^https?:\/\//i.test(target)) {
+         const clean = sanitizeUrl(target);
+         if (clean !== '#' && /^https?:\/\//i.test(clean)) {
+            const escUrl = escHtml(clean);
+            const label = altTrim ? `🖼 ${escHtml(altTrim)}: ${escUrl}` : `🖼 ${escUrl}`;
+            images.push(
+               `<a href="${escUrl}" class="msg-link msg-external-link msg-md-image-link" data-url="${escUrl}" title="Open external image: ${escUrl}" rel="noopener noreferrer">${label}</a>`
+            );
+         } else {
+            images.push(`<span class="msg-md-image-placeholder">[image: ${escHtml(altTrim || target)}]</span>`);
+         }
+         return `@@@IMG_${idx}@@@`;
+      }
+
+      if (mode === 'pack') {
+         const resolved = resolvePackImagePath(basePath, target);
+         if (resolved) {
+            images.push(`<img src="${escHtml(resolved)}" alt="${escHtml(altTrim)}" class="msg-md-image" loading="lazy">`);
+            return `@@@IMG_${idx}@@@`;
+         }
+      }
+
+      images.push(`<span class="msg-md-image-placeholder">[image: ${escHtml(altTrim || target)}]</span>`);
+      return `@@@IMG_${idx}@@@`;
+   });
+
+   // Raw URLs only (full visible URLs, no [label](url) disguised links)
    const rawUrlRegex = /\bhttps?:\/\/[^\s<>"'\[\]\(\)]+(?:\([^\s<>"'\[\]\(\)]*\)[^\s<>"'\[\]\(\)]*)*[^\s<>"'`.,:;!?\(\)\[\]\{\}]/g;
    text = text.replace(rawUrlRegex, (url) => {
       const clean = sanitizeUrl(url);
@@ -2966,119 +3156,209 @@ export function renderMarkdown(raw: string): string {
          const idx = rawUrls.length;
          const esc = escHtml(clean);
          rawUrls.push(`<a href="${esc}" class="msg-link msg-external-link" data-url="${esc}" title="Open external link: ${esc}" rel="noopener noreferrer">${esc}</a>`);
-         return `@@@RAWURL${idx}@@@`;
+         return `@@@RAWURL_${idx}@@@`;
       }
       return url;
    });
 
-   // 2. Process block elements line-by-line
-   const lines = text.split('\n');
-   const result: string[] = [];
+   // 2. Process block elements recursively (supports nested blockquotes and lists)
+   const renderBlocks = (blockLines: string[]): string[] => {
+      const result: string[] = [];
+      const listStack: Array<{ indent: number; type: 'ul' | 'ol' }> = [];
+      let bqLines: string[] = [];
+      let paraLines: string[] = [];
 
-   let listType: 'ul' | 'ol' | null = null;
-   let bqLines: string[] = [];
-   let paraLines: string[] = [];
-
-   const flushList = () => {
-      if (listType) {
-         result.push(listType === 'ul' ? '</ul>' : '</ol>');
-         listType = null;
-      }
-   };
-
-   const flushBq = () => {
-      if (bqLines.length > 0) {
-         result.push(`<blockquote class="msg-blockquote">${bqLines.map(l => inlineFormat(escHtml(l))).join('<br>')}</blockquote>`);
-         bqLines = [];
-      }
-   };
-
-   const flushPara = () => {
-      if (paraLines.length > 0) {
-         result.push(`<p class="msg-para">${paraLines.map(l => inlineFormat(escHtml(l))).join('<br>')}</p>`);
-         paraLines = [];
-      }
-   };
-
-   const flushAll = () => {
-      flushList();
-      flushBq();
-      flushPara();
-   };
-
-   for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-
-      // Placeholder check
-      const cbMatch = line.trim().match(/^@@@CODE_BLOCK_(\d+)@@@$/);
-      if (cbMatch) {
-         flushAll();
-         result.push(codeBlocks[Number(cbMatch[1])]);
-         continue;
-      }
-
-      // Blank line terminates active blocks
-      if (line.trim() === '') {
-         flushAll();
-         continue;
-      }
-
-      // Horizontal rule (3 or more dashes on its own line: ---, ----, ---------, etc.)
-      if (/^-{3,}$/.test(line.trim())) {
-         flushAll();
-         result.push('<hr class="msg-hr">');
-         continue;
-      }
-
-      // Blockquote
-      const bqMatch = line.match(/^>\s?(.*)$/);
-      if (bqMatch) {
-         flushList();
-         flushPara();
-         bqLines.push(bqMatch[1]);
-         continue;
-      } else {
-         flushBq();
-      }
-
-      // Lists
-      const ulMatch = line.match(/^[\*\-\+]\s+(.+)$/);
-      const olMatch = line.match(/^\d+\.\s+(.+)$/);
-      if (ulMatch || olMatch) {
-         flushPara();
-         const currentType = ulMatch ? 'ul' : 'ol';
-         const itemText = ulMatch ? ulMatch[1] : olMatch![1];
-
-         if (listType !== currentType) {
-            flushList();
-            result.push(currentType === 'ul' ? '<ul class="msg-list">' : '<ol class="msg-list">');
-            listType = currentType;
+      const closeListsTo = (minCount: number) => {
+         while (listStack.length > minCount) {
+            const top = listStack.pop()!;
+            result.push(top.type === 'ul' ? '</li></ul>' : '</li></ol>');
          }
-         result.push(`<li>${inlineFormat(escHtml(itemText))}</li>`);
-         continue;
-      } else {
+      };
+
+      const flushList = () => {
+         closeListsTo(0);
+      };
+
+      const flushBq = () => {
+         if (bqLines.length > 0) {
+            const inner = renderBlocks(bqLines).join('');
+            result.push(`<blockquote class="msg-blockquote">${inner}</blockquote>`);
+            bqLines = [];
+         }
+      };
+
+      const flushPara = () => {
+         if (paraLines.length > 0) {
+            result.push(restoreInline(`<p class="msg-para">${paraLines.map(l => inlineFormat(escHtml(l))).join('<br>')}</p>`));
+            paraLines = [];
+         }
+      };
+
+      const flushAll = () => {
          flushList();
-      }
-
-      // Headings
-      const hMatch = line.match(/^(#{1,6})\s+(.+)$/);
-      if (hMatch) {
+         flushBq();
          flushPara();
-         const level = hMatch[1].length;
-         result.push(`<h${level} class="msg-h${level}">${inlineFormat(escHtml(hMatch[2]))}</h${level}>`);
-         continue;
+      };
+
+      for (let i = 0; i < blockLines.length; i++) {
+         const line = blockLines[i];
+         const trimmed = line.trim();
+
+         // Code block placeholder (pushed untouched so inline restore never touches code content)
+         const cbMatch = trimmed.match(/^@@@CODE_BLOCK_(\d+)@@@$/);
+         if (cbMatch) {
+            flushAll();
+            result.push(codeBlocks[Number(cbMatch[1])]);
+            continue;
+         }
+
+         // Blank line terminates active blocks
+         if (trimmed === '') {
+            flushAll();
+            continue;
+         }
+
+         // Blockquote (supports nested `> >` via recursion)
+         const bqMatch = line.match(/^\s*>\s?(.*)$/);
+         if (bqMatch) {
+            flushList();
+            flushPara();
+            bqLines.push(bqMatch[1]);
+            continue;
+         } else {
+            flushBq();
+         }
+
+         // Setext heading (=== -> h1, --- -> h2) when immediately after paragraph lines
+         if (paraLines.length > 0 && /^(?:=+|-+)$/.test(trimmed)) {
+            const level = trimmed[0] === '=' ? 1 : 2;
+            const headingContent = paraLines.map(l => inlineFormat(escHtml(l))).join('<br>');
+            paraLines = [];
+            result.push(restoreInline(`<h${level} class="msg-h${level}">${headingContent}</h${level}>`));
+            continue;
+         }
+
+         // Horizontal rule (---, ***, ___, spaced variants)
+         if (isHorizontalRule(line)) {
+            flushAll();
+            result.push('<hr class="msg-hr">');
+            continue;
+         }
+
+         // GFM pipe table
+         if (i + 1 < blockLines.length && line.includes('|')) {
+            const alignments = parseTableDelimiter(blockLines[i + 1]);
+            if (alignments) {
+               flushAll();
+               const headerCells = splitTableRow(line);
+               const colCount = Math.max(headerCells.length, alignments.length);
+               const ths = Array.from({ length: colCount }, (_, colIdx) => {
+                  const align = alignments[colIdx] || '';
+                  const style = align ? ` style="text-align: ${align};"` : '';
+                  const cell = headerCells[colIdx] ?? '';
+                  return `<th${style}>${inlineFormat(escHtml(cell))}</th>`;
+               }).join('');
+               let tableHtml = `<div class="msg-table-wrap"><table class="msg-table"><thead><tr>${ths}</tr></thead>`;
+               i += 2;
+               const bodyRows: string[] = [];
+               while (i < blockLines.length) {
+                  const rowLine = blockLines[i];
+                  if (rowLine.trim() === '' || !rowLine.includes('|')) break;
+                  const cells = splitTableRow(rowLine);
+                  const tds = Array.from({ length: colCount }, (_, colIdx) => {
+                     const align = alignments[colIdx] || '';
+                     const style = align ? ` style="text-align: ${align};"` : '';
+                     const cell = cells[colIdx] ?? '';
+                     return `<td${style}>${inlineFormat(escHtml(cell))}</td>`;
+                  }).join('');
+                  bodyRows.push(`<tr>${tds}</tr>`);
+                  i++;
+               }
+               i -= 1;
+               if (bodyRows.length > 0) {
+                  tableHtml += `<tbody>${bodyRows.join('')}</tbody>`;
+               }
+               tableHtml += '</table></div>';
+               result.push(restoreInline(tableHtml));
+               continue;
+            }
+         }
+
+         // Nested & task lists
+         const expanded = line.replace(/\t/g, '  ');
+         const listMatch = expanded.match(/^(\s*)([\*\-\+]|\d+\.)\s+(.*)$/);
+         if (listMatch) {
+            flushPara();
+            const indent = listMatch[1].length;
+            const marker = listMatch[2];
+            const currentType: 'ul' | 'ol' = /\d+\./.test(marker) ? 'ol' : 'ul';
+            const startNum = currentType === 'ol' ? parseInt(marker, 10) : 1;
+            let itemText = listMatch[3];
+            let taskClass = '';
+            let checkboxHtml = '';
+
+            if (currentType === 'ul') {
+               const taskMatch = itemText.match(/^\[([ xX])\]\s+(.*)$/);
+               if (taskMatch) {
+                  const checked = taskMatch[1].toLowerCase() === 'x';
+                  taskClass = ' class="msg-task-item"';
+                  checkboxHtml = `<input type="checkbox" class="msg-task-checkbox" disabled${checked ? ' checked' : ''}>`;
+                  itemText = taskMatch[2];
+               }
+            }
+
+            if (listStack.length === 0) {
+               const startAttr = (currentType === 'ol' && startNum !== 1) ? ` start="${startNum}"` : '';
+               result.push(`<${currentType} class="msg-list"${startAttr}>`);
+               listStack.push({ indent, type: currentType });
+            } else {
+               let top = listStack[listStack.length - 1];
+               if (indent > top.indent) {
+                  const startAttr = (currentType === 'ol' && startNum !== 1) ? ` start="${startNum}"` : '';
+                  result.push(`<${currentType} class="msg-list msg-list-nested"${startAttr}>`);
+                  listStack.push({ indent, type: currentType });
+               } else {
+                  while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) {
+                     const popped = listStack.pop()!;
+                     result.push(popped.type === 'ul' ? '</li></ul>' : '</li></ol>');
+                  }
+                  top = listStack[listStack.length - 1];
+                  if (top.type !== currentType) {
+                     const popped = listStack.pop()!;
+                     result.push(popped.type === 'ul' ? '</li></ul>' : '</li></ol>');
+                     const startAttr = (currentType === 'ol' && startNum !== 1) ? ` start="${startNum}"` : '';
+                     result.push(`<${currentType} class="msg-list"${startAttr}>`);
+                     listStack.push({ indent, type: currentType });
+                  } else {
+                     result.push('</li>');
+                  }
+               }
+            }
+
+            result.push(restoreInline(`<li${taskClass}>${checkboxHtml}${inlineFormat(escHtml(itemText))}`));
+            continue;
+         } else {
+            flushList();
+         }
+
+         // ATX Headings (# through ######, stripping optional closing hashes)
+         const hMatch = line.match(/^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/);
+         if (hMatch) {
+            flushPara();
+            const level = hMatch[1].length;
+            result.push(restoreInline(`<h${level} class="msg-h${level}">${inlineFormat(escHtml(hMatch[2]))}</h${level}>`));
+            continue;
+         }
+
+         // Standard paragraph line (buffered)
+         paraLines.push(trimmed);
       }
 
-      // Standard paragraph line (buffered)
-      paraLines.push(line.trim());
-   }
+      flushAll();
+      return result;
+   };
 
-   flushAll();
-
-   // 3. Restore inline code and raw URLs
-   return result.join('')
-      .replace(/@@@INLINE_CODE_(\d+)@@@/g, (_m, idx) => inlineCodes[Number(idx)] || '')
-      .replace(/@@@RAWURL(\d+)@@@/g, (_m, idx) => rawUrls[Number(idx)] || '');
+   return renderBlocks(text.split('\n')).join('');
 }
 
 async function confirmOpenExternalLink(url: string): Promise<void> {

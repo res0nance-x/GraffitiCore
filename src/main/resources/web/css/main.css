@@ -1174,6 +1174,15 @@ code {
     border-radius: 4px;
     overflow-x: auto;
     margin: 0.3rem 0;
+    white-space: pre;
+    word-break: normal;
+    overflow-wrap: normal;
+}
+.msg-text-content .msg-code-block code,
+.msg-code-block code {
+    background: none;
+    padding: 0;
+    white-space: pre;
 }
 .msg-text-content .msg-link,
 .msg-link {
@@ -1186,6 +1195,69 @@ code {
     border-top: 1px solid var(--button);
     opacity: 0.55;
     margin: 0.65rem 0;
+}
+.msg-text-content .msg-h4,
+.msg-h4 {
+    font-size: 0.96rem;
+    margin: 0.25rem 0 0.1rem 0;
+    font-weight: bold;
+}
+.msg-text-content .msg-h5,
+.msg-h5 {
+    font-size: 0.9rem;
+    margin: 0.2rem 0 0.1rem 0;
+    font-weight: bold;
+    opacity: 0.9;
+}
+.msg-text-content .msg-h6,
+.msg-h6 {
+    font-size: 0.85rem;
+    margin: 0.2rem 0 0.1rem 0;
+    font-weight: bold;
+    opacity: 0.8;
+}
+.msg-list-nested {
+    margin-top: 0.15rem;
+    margin-bottom: 0.15rem;
+}
+.msg-task-item {
+    list-style: none;
+    margin-left: -1.1rem;
+}
+.msg-task-checkbox {
+    margin-right: 0.4rem;
+    vertical-align: middle;
+}
+.msg-table-wrap {
+    overflow-x: auto;
+    margin: 0.4rem 0;
+    max-width: 100%;
+}
+.msg-table {
+    border-collapse: collapse;
+    font-size: 0.92em;
+    min-width: 0;
+}
+.msg-table th,
+.msg-table td {
+    border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+    padding: 0.3rem 0.55rem;
+    text-align: left;
+}
+.msg-table th {
+    background: var(--code-bg, rgba(128, 128, 128, 0.14));
+    font-weight: 600;
+}
+.msg-md-image {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+    margin: 0.25rem 0;
+    display: block;
+}
+.msg-md-image-placeholder {
+    font-style: italic;
+    opacity: 0.75;
 }
 
 
