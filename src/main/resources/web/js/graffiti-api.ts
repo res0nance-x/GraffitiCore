@@ -263,6 +263,19 @@ async function postJson<T extends { ok: boolean; error?: string }>(
 }
 
 
+function blobToBase64(blob: Blob): Promise<string> {
+   return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+         const result = typeof reader.result === 'string' ? reader.result : '';
+         const commaIdx = result.indexOf(',');
+         resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(reader.error || new Error('Failed to read exported data'));
+      reader.readAsDataURL(blob);
+   });
+}
+
 async function download(path: string, params: Record<string, string> = {}, filename?: string): Promise<void> {
    const url = new URL(path, window.location.origin);
    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
@@ -320,6 +333,11 @@ export const graffiti = {
       const disp = res.headers.get('content-disposition') || '';
       const match = /filename="?([^"]+)"?/i.exec(disp);
       const filename = match?.[1] || `${key.slice(0, 8)}.gsk`;
+      if ((window as any).Android && typeof (window as any).Android.downloadBase64 === 'function') {
+         const base64 = await blobToBase64(blob);
+         (window as any).Android.downloadBase64(base64, filename);
+         return;
+      }
       const objectUrl = URL.createObjectURL(blob);
       try {
          const a = document.createElement('a');
