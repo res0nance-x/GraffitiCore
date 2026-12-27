@@ -959,7 +959,11 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 	}
 
 	private fun refreshMessages(header: JSONObject? = null): Content {
-		if (header?.optBoolean("full", false) == true) {
+		val full = header != null && (
+			paramOrHeader(header, "full")?.equals("true", ignoreCase = true) == true ||
+				header.optBoolean("full", false)
+			)
+		if (full) {
 			p2p.resetPeerQueryTimes()
 		}
 		p2p.syncAllConnectedNodes()

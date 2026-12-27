@@ -429,8 +429,8 @@ export const graffiti = {
       return putJson('/api/messages/meta', { keys });
    },
 
-   refreshMessages(): Promise<ApiOk> {
-      return get('/api/messages/refresh');
+   refreshMessages(full = true): Promise<ApiOk> {
+      return get('/api/messages/refresh', full ? { full: 'true' } : {});
    },
 
    contentUrl(key: string): string {
@@ -546,8 +546,8 @@ export const graffiti = {
       return parseJson<ApiOk>(res);
    },
 
-   refresh(): Promise<ApiOk> {
-      return get('/api/messages/refresh');
+   refresh(full = true): Promise<ApiOk> {
+      return get('/api/messages/refresh', full ? { full: 'true' } : {});
    },
 
    // ── Background Commands ───────────────────────────────────────────────

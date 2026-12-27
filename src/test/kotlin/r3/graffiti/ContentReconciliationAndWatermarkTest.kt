@@ -158,4 +158,96 @@ class ContentReconciliationAndWatermarkTest {
 		serverP2P.stopTCPServer()
 		clientNode.close()
 	}
+
+	@Test
+	fun testBackdatedQueryOrderTimestampCannotSkipDeltaSync(@TempDir tempDir: File) {
+		val relayDir = File(tempDir, "relay").also { it.mkdirs() }
+		val clientDir = File(tempDir, "client").also { it.mkdirs() }
+
+		val relayP2P = GraffitiP2P(relayDir, relayEnabledAtStartup = true)
+		val clientP2P = GraffitiP2P(clientDir)
+
+		val alice = clientP2P.createIdentity()
+		val bob = relayP2P.createIdentity()
+
+		val freePort = ServerSocket(0).use { it.localPort }
+		relayP2P.startTCPServer(freePort)
+		val clientNode = clientP2P.getTCPNode(java.net.InetSocketAddress("127.0.0.1", freePort))
+
+		// Wait for initial sync so client records a non-zero serverTime watermark on relay.
+		val deadline1 = System.currentTimeMillis() + 5000L
+		while (System.currentTimeMillis() < deadline1 && clientP2P.getPeerQueryTime(clientNode) == 0L) {
+			Thread.sleep(50)
+		}
+		val clientWatermark = clientP2P.getPeerQueryTime(clientNode)
+		assertTrue(clientWatermark > 0L)
+
+		// Now disconnect client (simulating Android background mode missing the live push).
+		clientNode.close()
+		Thread.sleep(100)
+
+		// Create a message on a sender node whose arrival timestamp on relay is artificially
+		// backdated below clientWatermark (simulating queryOrderTimestamps set before completion).
+		val senderDir = File(tempDir, "sender").also { it.mkdirs() }
+		val senderP2P = GraffitiP2P(senderDir)
+		senderP2P.importIdentity(bob)
+		val msgKey = senderP2P.pkeEncrypt(TestStringContent("Delayed relay message"), bob, alice.asPeer())
+		relayP2P.queryOrderTimestamps[msgKey] = (clientWatermark - 500L).coerceAtLeast(1L)
+
+		val senderNode = senderP2P.getTCPNode(java.net.InetSocketAddress("127.0.0.1", freePort))
+		val deadline2 = System.currentTimeMillis() + 5000L
+		while (System.currentTimeMillis() < deadline2 && !relayP2P.hasContent(msgKey)) {
+			Thread.sleep(50)
+		}
+		assertTrue(relayP2P.hasContent(msgKey), "Relay should have received the message")
+		val relayMsgTime = relayP2P.getMetaTimeByKey(msgKey)!!
+		assertTrue(
+			relayMsgTime > clientWatermark,
+			"Completed message time ($relayMsgTime) must exceed already-served watermark ($clientWatermark)"
+		)
+
+		// Reconnect client with its existing watermark; delta sync must still deliver the message.
+		clientP2P.getTCPNode(java.net.InetSocketAddress("127.0.0.1", freePort))
+		val deadline3 = System.currentTimeMillis() + 5000L
+		while (System.currentTimeMillis() < deadline3 && !clientP2P.hasContent(msgKey)) {
+			Thread.sleep(50)
+		}
+		assertTrue(clientP2P.hasContent(msgKey), "Client must receive message even after backdated arrival timestamp")
+
+		senderNode.close()
+		relayP2P.stopTCPServer()
+	}
+
+	@Test
+	fun testExitingBackgroundModeResetsQueryTimes(@TempDir tempDir: File) {
+		val serverDir = File(tempDir, "server").also { it.mkdirs() }
+		val clientDir = File(tempDir, "client").also { it.mkdirs() }
+
+		val serverP2P = GraffitiP2P(serverDir, relayEnabledAtStartup = true)
+		val clientP2P = GraffitiP2P(clientDir)
+
+		val alice = clientP2P.createIdentity()
+		val bob = serverP2P.createIdentity()
+		serverP2P.pkeEncrypt(TestStringContent("Seed"), bob, alice.asPeer())
+
+		val freePort = ServerSocket(0).use { it.localPort }
+		serverP2P.startTCPServer(freePort)
+		val clientNode = clientP2P.getTCPNode(java.net.InetSocketAddress("127.0.0.1", freePort))
+
+		val deadline = System.currentTimeMillis() + 5000L
+		while (System.currentTimeMillis() < deadline && clientP2P.getPeerQueryTime(clientNode) == 0L) {
+			Thread.sleep(50)
+		}
+		assertTrue(clientP2P.getPeerQueryTime(clientNode) > 0L)
+
+		clientP2P.setBackgroundMode(true)
+		assertTrue(clientP2P.isBackgroundMode())
+
+		clientP2P.setBackgroundMode(false)
+		assertFalse(clientP2P.isBackgroundMode())
+		assertEquals(0L, clientP2P.getPeerQueryTime(clientNode), "Exiting background mode should reset query times")
+
+		serverP2P.stopTCPServer()
+		clientNode.close()
+	}
 }

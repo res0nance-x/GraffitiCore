@@ -212,6 +212,7 @@ class GraffitiP2P(
 
 	// ── Message Arrival Ordering ──────────────────────────────────────────────
 	private val lastAssignedTimestamp = AtomicLong(0L)
+	private val maxServedServerTime = AtomicLong(0L)
 	val queryOrderTimestamps = ConcurrentHashMap<EncryptedMetaKey, Long>()
 
 	fun nextMonotonicTimestamp(): Long {
@@ -382,12 +383,47 @@ class GraffitiP2P(
 			}
 		}
 
+	private fun computeServerTime(): Long {
+		val currentTs = nextMonotonicTimestamp()
+		var serverTime = currentTs
+		activeWatermarkSupplier?.invoke()?.let { cmdWm ->
+			serverTime = minOf(serverTime, cmdWm)
+		}
+		val now = System.currentTimeMillis()
+		var minInFlight: Long? = null
+		pendingContentRequests.forEach { (key, since) ->
+			if ((now - since) < 30_000L) {
+				val ts = queryOrderTimestamps[key]
+				val cur = minInFlight
+				if (ts != null && (cur == null || ts < cur)) {
+					minInFlight = ts
+				}
+			}
+		}
+		pendingPeerContent.values.forEach { map ->
+			map.keys.forEach { key ->
+				val ts = queryOrderTimestamps[key]
+				val cur = minInFlight
+				if (ts != null && (cur == null || ts < cur)) {
+					minInFlight = ts
+				}
+			}
+		}
+		minInFlight?.let { earliest ->
+			serverTime = minOf(serverTime, (earliest - 1L).coerceAtLeast(0L))
+		}
+		val clamped = serverTime.coerceAtLeast(0L)
+		if (clamped > 0L) {
+			maxServedServerTime.accumulateAndGet(clamped) { prev, next -> maxOf(prev, next) }
+		}
+		return clamped
+	}
+
 	private fun handleQueryMessage(node: TCPNode, rawHead: ByteArray) {
 		val msg = QueryMessage.read(rawHead.toDataInputStream())
 		nodeQueryMap[node] = msg
 		val isAskingAll = msg.isAskingAllRecipients()
-		val currentTs = nextMonotonicTimestamp()
-		val serverTime = activeWatermarkSupplier?.invoke()?.let { minOf(it, currentTs) } ?: currentTs
+		val serverTime = computeServerTime()
 		val metaList = mutableListOf<EncryptedContentMetaData>()
 		metaCache.values.forEach { eMeta ->
 			val msgTime = metaTimeCache[eMeta.key] ?: 0L
@@ -418,6 +454,8 @@ class GraffitiP2P(
 		val wantContent = mutableListOf<EncryptedMetaKey>()
 		val wantMeta = mutableListOf<EncryptedMetaKey>()
 		val wantPeers = mutableSetOf<PeerKey>()
+		val wantPeerContentKeys = mutableListOf<EncryptedMetaKey>()
+		var skippedPendingOnOtherNode = false
 		debug("Received QueryResponse from ${node.remoteAddress}: ${headerList.size} header item(s)")
 		headerList.forEach { msgHeader ->
 			contentHolders.computeIfAbsent(msgHeader.key) { ConcurrentHashMap.newKeySet() }.add(node)
@@ -460,12 +498,18 @@ class GraffitiP2P(
 			val now = System.currentTimeMillis()
 			val pendingSince = pendingContentRequests[msgHeader.key]
 			val isPending = pendingSince != null && (now - pendingSince) < 30_000L
-			if (isPending) return@forEach
+			if (isPending) {
+				if (inFlightNodeRequests[msgHeader.key] != node) {
+					skippedPendingOnOtherNode = true
+				}
+				return@forEach
+			}
 			val authorPeer = getPeerByKey(msgHeader.author)
 			val isLargeForClient = !relayEnabled && autoDownloadThresholdBytes > 0L && msgHeader.contentLength > autoDownloadThresholdBytes
 			if (authorPeer == null) {
 				pendingPeerContent.computeIfAbsent(msgHeader.author) { ConcurrentHashMap() }[msgHeader.key] = node
 				wantPeers.add(msgHeader.author)
+				wantPeerContentKeys.add(msgHeader.key)
 			} else {
 				pendingContentRequests[msgHeader.key] = now
 				inFlightNodeRequests[msgHeader.key] = node
@@ -490,15 +534,18 @@ class GraffitiP2P(
 			debug("No content requests needed from ${node.remoteAddress} after QueryResponse")
 		}
 
-		if (wantContent.isEmpty() && wantPeers.isEmpty() && wantMeta.isEmpty()) {
-			if (serverTime > 0L) {
+		if (!skippedPendingOnOtherNode && serverTime > 0L) {
+			if (wantContent.isEmpty() && wantPeers.isEmpty() && wantMeta.isEmpty()) {
 				setPeerQueryTime(node, serverTime)
+			} else {
+				pendingBatchWatermark[node] = maxOf(pendingBatchWatermark[node] ?: 0L, serverTime)
+				val set = batchPendingKeys.computeIfAbsent(node) { ConcurrentHashMap.newKeySet() }
+				set.addAll(wantContent)
+				set.addAll(wantMeta)
+				set.addAll(wantPeerContentKeys)
 			}
-		} else if (serverTime > 0L) {
-			pendingBatchWatermark[node] = maxOf(pendingBatchWatermark[node] ?: 0L, serverTime)
-			val set = batchPendingKeys.computeIfAbsent(node) { ConcurrentHashMap.newKeySet() }
-			set.addAll(wantContent)
-			set.addAll(wantMeta)
+		} else if (skippedPendingOnOtherNode) {
+			debug("Deferring watermark update for ${node.remoteAddress}: one or more headers are in flight on another node")
 		}
 	}
 
@@ -604,20 +651,32 @@ class GraffitiP2P(
 		}
 	}
 
+	private fun markBatchKeyComplete(node: TCPNode, key: EncryptedMetaKey) {
+		val pending = batchPendingKeys[node] ?: return
+		pending.remove(key)
+		if (pending.isEmpty()) {
+			if (batchPendingKeys.remove(node, pending)) {
+				val time = pendingBatchWatermark.remove(node) ?: 0L
+				if (time > 0L) setPeerQueryTime(node, time)
+			}
+		}
+	}
+
 	private fun completeInFlightKey(node: TCPNode, eMeta: EncryptedContentMetaData) {
 		contentHolders.computeIfAbsent(eMeta.key) { ConcurrentHashMap.newKeySet() }.add(node)
 		pendingContentRequests.remove(eMeta.key)
 		inFlightNodeRequests.remove(eMeta.key)
-		batchPendingKeys[node]?.remove(eMeta.key)
-		if (batchPendingKeys[node]?.isEmpty() == true) {
-			batchPendingKeys.remove(node)
-			val time = pendingBatchWatermark.remove(node) ?: 0L
-			if (time > 0L) setPeerQueryTime(node, time)
-		}
+		markBatchKeyComplete(node, eMeta.key)
 		val isNew = !metaCache.containsKey(eMeta.key)
 		metaCache[eMeta.key] = eMeta
 		if (isNew) {
-			val ts = queryOrderTimestamps.remove(eMeta.key) ?: nextMonotonicTimestamp()
+			val preferredTs = queryOrderTimestamps.remove(eMeta.key)
+			val minSafeTs = maxServedServerTime.get()
+			val ts = if (preferredTs != null && preferredTs > minSafeTs) {
+				preferredTs
+			} else {
+				nextMonotonicTimestamp()
+			}
 			metaTimeCache[eMeta.key] = ts
 			appendMetaIndex(eMeta, ts)
 		} else {
@@ -885,7 +944,11 @@ class GraffitiP2P(
 							pendingContentRequests[metaKey] = now
 							inFlightNodeRequests[metaKey] = activeNode
 							nodeKeys.computeIfAbsent(activeNode) { mutableListOf() }.add(metaKey)
+						} else {
+							markBatchKeyComplete(targetNode, metaKey)
 						}
+					} else if (isMessageDeleted(metaKey)) {
+						markBatchKeyComplete(targetNode, metaKey)
 					}
 				}
 				nodeKeys.forEach { (targetNode, keys) ->
@@ -1710,7 +1773,9 @@ class GraffitiP2P(
 			wakeReconnectManager()
 		} else {
 			log("P2P exiting background connection mode — restoring persistent outbound connections")
+			resetPeerQueryTimes()
 			retryPendingConnectionsImmediately()
+			syncAllConnectedNodes()
 			wakePingManager()
 		}
 	}

@@ -20,10 +20,12 @@ let lastWhitelist: boolean | undefined = undefined;
 
 let isSyncing = false;
 let pendingSync = false;
+let pendingForced = false;
 
 export async function syncState(forced = false): Promise<void> {
    if (isSyncing) {
       pendingSync = true;
+      if (forced) pendingForced = true;
       return;
    }
    isSyncing = true;
@@ -86,8 +88,10 @@ export async function syncState(forced = false): Promise<void> {
    } finally {
       isSyncing = false;
       if (pendingSync) {
+         const nextForced = pendingForced;
          pendingSync = false;
-         void syncState(false);
+         pendingForced = false;
+         void syncState(nextForced);
       }
    }
 }
