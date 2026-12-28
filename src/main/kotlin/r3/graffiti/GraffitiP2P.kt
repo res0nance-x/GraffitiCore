@@ -424,7 +424,7 @@ class GraffitiP2P(
 		nodeQueryMap[node] = msg
 		val isAskingAll = msg.isAskingAllRecipients()
 		val serverTime = computeServerTime()
-		val metaList = mutableListOf<EncryptedContentMetaData>()
+		val metaList = mutableListOf<Pair<EncryptedContentMetaData, Long>>()
 		metaCache.values.forEach { eMeta ->
 			val msgTime = metaTimeCache[eMeta.key] ?: 0L
 			if (msg.queryTime > 0L && msgTime <= msg.queryTime) return@forEach
@@ -432,12 +432,12 @@ class GraffitiP2P(
 			if (!msg.matches(eMeta)) return@forEach
 			val contentExists =
 				smallContentCache.containsKey(eMeta.key) || File(contentDir, "${eMeta.key}").exists()
-			if (contentExists) metaList.add(eMeta)
+			if (contentExists) metaList.add(eMeta to msgTime)
 		}
-		metaList.sortBy { metaTimeCache[it.key] ?: 0L }
+		metaList.sortBy { it.second }
 		node.send(
 			QueryResponseMessage(serverTime).serialize(),
-			ListWritable(metaList.map { it.toHeader(getContentSize(it.key)) }).serialize()
+			ListWritable(metaList.map { (eMeta, _) -> eMeta.toHeader(getContentSize(eMeta.key)) }).serialize()
 		)
 		debug("Query from ${node.remoteAddress} (since=${msg.queryTime}): returning ${metaList.size} metadata items (out of ${metaCache.size})")
 	}
@@ -1571,8 +1571,9 @@ class GraffitiP2P(
 
 	fun getMessageKeysInTimeOrder(): List<String> =
 		metaCache.keys
-			.sortedBy { metaTimeCache[it] ?: 0L }
-			.map { it.toString() }
+			.map { it to (metaTimeCache[it] ?: 0L) }
+			.sortedBy { it.second }
+			.map { it.first.toString() }
 
 	fun getDecryptedMeta(key: EncryptedMetaKey): Pair<ContentMeta, Password256>? {
 		decryptedMetaCache[key]?.let { return it }

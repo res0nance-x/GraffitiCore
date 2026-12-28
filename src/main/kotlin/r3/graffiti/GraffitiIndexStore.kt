@@ -386,13 +386,14 @@ class GraffitiIndexStore(val graffitiDir: File) {
 				val tempFile = File(graffitiDir, "meta.idx.tmp")
 				val sortedEntries = metaCache.entries
 					.filter { !deletedCache.contains(it.key) }
-					.sortedBy { metaTimeCache[it.key] ?: 0L }
+					.map { (key, eMeta) -> Triple(key, eMeta, metaTimeCache[key]) }
+					.sortedBy { it.third ?: 0L }
 				tempFile.outputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { bos ->
 					DataOutputStream(bos).use { dos ->
 						dos.writeInt(MAGIC_META_INDEX)
 						dos.writeShort(INDEX_VERSION.toInt())
-						for ((key, eMeta) in sortedEntries) {
-							val ts = metaTimeCache[key] ?: System.currentTimeMillis()
+						for ((_, eMeta, rawTs) in sortedEntries) {
+							val ts = rawTs ?: System.currentTimeMillis()
 							val bytes = eMeta.serialize()
 							dos.writeLong(ts)
 							dos.writeInt(bytes.size)
