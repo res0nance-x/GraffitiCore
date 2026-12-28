@@ -999,7 +999,6 @@ class GraffitiP2P(
 			outboundTargets[addr] = autoSync
 			return node
 		}
-		pendingReconnects.remove(addr)
 		explicitlyDisconnected.remove(addr)
 		outboundTargets[addr] = autoSync
 		val socket = Socket()
@@ -1007,6 +1006,7 @@ class GraffitiP2P(
 			socket.tcpNoDelay = true
 		} catch (_: Exception) {}
 		socket.connect(addr)
+		pendingReconnects.remove(addr)
 		val newNode = TCPNode(socket, blockHandler)
 		newNode.bridgeBlockInterceptor = bridgeManager::handleBridgeRawBlock
 		newNode.onTransferStateChanged = {
