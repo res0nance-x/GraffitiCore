@@ -22,12 +22,14 @@ class GraffitiSecretKeyApiTest {
 		val apiA = GraffitiAPI(p2pA) {}
 		val apiB = GraffitiAPI(p2pB) {}
 
-		// 1. Create random identity on Node A
+		// 1. Create random identity on Node A (defaults to persistent)
 		val createRes = JSONObject(
 			apiA.handle(JSONObject().put("path", "/api/identity/create"), null)!!.readString()
 		)
 		assertTrue(createRes.getBoolean("ok"))
+		assertTrue(createRes.getBoolean("persistent"))
 		val createdKey = createRes.getString("key")
+		assertTrue(p2pA.isIdentityPersistent(p2pA.listIdentities().first { it.key.toString() == createdKey }.key))
 
 		// 2. Export as password-protected .gsk
 		val exportContent = apiA.handle(
@@ -54,20 +56,32 @@ class GraffitiSecretKeyApiTest {
 		assertFalse(wrongRes.getBoolean("ok"))
 		assertEquals("INVALID_PASSWORD", wrongRes.getString("error"))
 
-		// 4. Correct password imports identity on Node B persistently
-		val okRes = JSONObject(
+		// 4. Correct password with explicit false imports ephemerally on Node B
+		val ephRes = JSONObject(
 			apiB.handle(
 				JSONObject()
 					.put("path", "/api/identity/import")
 					.put("x-gsk-password", "shared-topic-secret")
-					.put("x-gsk-persistent", "true"),
+					.put("x-gsk-persistent", "false"),
+				BinaryContent(gskBytes, "topic.gsk", "gsk")
+			)!!.readString()
+		)
+		assertTrue(ephRes.getBoolean("ok"))
+		assertFalse(p2pB.isIdentityPersistent(p2pB.listIdentities().first { it.key.toString() == createdKey }.key))
+
+		// 5. Importing without x-gsk-persistent defaults to persistent
+		val okRes = JSONObject(
+			apiB.handle(
+				JSONObject()
+					.put("path", "/api/identity/import")
+					.put("x-gsk-password", "shared-topic-secret"),
 				BinaryContent(gskBytes, "topic.gsk", "gsk")
 			)!!.readString()
 		)
 		assertTrue(okRes.getBoolean("ok"))
 		assertEquals(createdKey, okRes.getString("key"))
 		assertEquals("Alpha Topic", okRes.getString("label"))
-		assertFalse(okRes.getBoolean("alreadyExisted"))
+		assertTrue(okRes.getBoolean("alreadyExisted"))
 
 		val importedId = p2pB.listIdentities().firstOrNull { it.key.toString() == createdKey }
 		assertNotNull(importedId)

@@ -1294,12 +1294,12 @@ class GraffitiP2P(
 		}
 	}
 
-	fun createIdentity(persistent: Boolean = false): Identity {
+	fun createIdentity(persistent: Boolean = true): Identity {
 		val iden = Identity()
 		return importIdentity(iden, persistent)
 	}
 
-	fun importIdentity(iden: Identity, persistent: Boolean = false): Identity {
+	fun importIdentity(iden: Identity, persistent: Boolean = true): Identity {
 		if (listIdentities().none { it.key == iden.key }) {
 			ephemeralIdentities.add(iden)
 		}
@@ -1319,7 +1319,7 @@ class GraffitiP2P(
 	fun importIdentityGsk(
 		gskBytes: ByteArray,
 		password: String,
-		persistent: Boolean = false
+		persistent: Boolean = true
 	): Triple<Identity, String, Boolean> {
 		val imported = r3.pke.GraffitiSecretKey.import(gskBytes, password)
 		val existed = listIdentities().any { it.key == imported.identity.key }

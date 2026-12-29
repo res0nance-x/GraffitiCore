@@ -614,8 +614,11 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 				null
 			}
 		}
-		val persistent = bodyJson?.optBoolean("persistent", false)
-			?: (header.optBoolean("persistent", false) || header.optString("persistent") == "true")
+		val persistent = when {
+			bodyJson?.has("persistent") == true -> bodyJson.optBoolean("persistent", true)
+			header.has("persistent") -> header.optBoolean("persistent", true)
+			else -> true
+		}
 		val iden = p2p.createIdentity(persistent = persistent)
 		stateManager.onIdentitiesChanged()
 		stateManager.onMessagesChanged()
@@ -661,9 +664,11 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		val password = header.optString("x-gsk-password").takeIf { it.isNotEmpty() }
 			?: header.optString("password").takeIf { it.isNotEmpty() }
 			?: return err("PASSWORD_REQUIRED")
-		val persistent = header.optString("x-gsk-persistent") == "true" ||
-			header.optBoolean("persistent", false) ||
-			header.optString("persistent") == "true"
+		val persistent = when {
+			header.has("x-gsk-persistent") -> header.optBoolean("x-gsk-persistent", true)
+			header.has("persistent") -> header.optBoolean("persistent", true)
+			else -> true
+		}
 		return try {
 			val rawBytes = content.createInputStream().use {
 				it.readNBytes(r3.pke.GraffitiSecretKey.MAX_GSK_SIZE + 1)

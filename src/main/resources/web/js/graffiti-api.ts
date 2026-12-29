@@ -310,7 +310,7 @@ export const graffiti = {
       return get('/api/identities');
    },
 
-   createIdentity(persistent = false): Promise<CreateIdentityResponse> {
+   createIdentity(persistent = true): Promise<CreateIdentityResponse> {
       return putJson('/api/identity/create', { persistent }) as Promise<CreateIdentityResponse>;
    },
 
@@ -351,7 +351,7 @@ export const graffiti = {
       }
    },
 
-   async importIdentity(file: File, password: string, persistent = false): Promise<ImportIdentityResponse> {
+   async importIdentity(file: File, password: string, persistent = true): Promise<ImportIdentityResponse> {
       const url = new URL('/api/identity/import', window.location.origin);
       const res = await fetch(url.toString(), {
          method: 'POST',

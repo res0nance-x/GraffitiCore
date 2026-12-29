@@ -122,10 +122,9 @@ export function buildTable(
          actionsCell.append(addPeerBtn);
       }
 
-      if (onTogglePersist && 'persistent' in item && item.key !== nodeKey) {
+      if (onTogglePersist && 'persistent' in item && !(item as IdentityEntry).persistent && item.key !== nodeKey) {
          const persistBtn = document.createElement('button');
-         const isPersistent = (item as IdentityEntry).persistent;
-         persistBtn.textContent = isPersistent ? 'Make Ephemeral' : 'Save';
+         persistBtn.textContent = 'Save';
          persistBtn.style.marginRight = '8px';
          persistBtn.addEventListener('click', () => onTogglePersist(item as IdentityEntry));
          actionsCell.append(persistBtn);

@@ -24,7 +24,7 @@ export async function refreshIdentities(): Promise<void> {
       },
       onTogglePersist: async (item: IdentityEntry) => {
          try {
-            await graffiti.setIdentityPersistence(item.key, !item.persistent);
+            await graffiti.setIdentityPersistence(item.key, true);
             await refreshIdentities();
          } catch (err) {
             alert(`Persistence update failed: ${(err as Error).message}`);
@@ -135,9 +135,8 @@ document.getElementById('create-identity')?.addEventListener('click', async () =
       confirmLabel: 'Create'
    });
    if (!data) return;
-   const saveOnDevice = data.saveOnDevice === 'on';
    try {
-      await graffiti.createIdentity(saveOnDevice);
+      await graffiti.createIdentity(true);
       await refreshIdentities();
    } catch (err) {
       alert(`Create identity failed: ${(err as Error).message}`);
@@ -228,7 +227,7 @@ export async function applyContactsState(identities: IdentityEntry[], peers: Pee
             },
             onTogglePersist: async (item: IdentityEntry) => {
                try {
-                  await graffiti.setIdentityPersistence(item.key, !item.persistent);
+                  await graffiti.setIdentityPersistence(item.key, true);
                } catch (err) {
                   alert(`Persistence update failed: ${(err as Error).message}`);
                }
