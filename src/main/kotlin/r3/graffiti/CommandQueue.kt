@@ -70,6 +70,7 @@ class CommandQueue(
 		onCommandUpdated?.invoke(command)
 
 		try {
+			val isCmdCancelled = { command.status == CommandStatus.CANCELLED || Thread.currentThread().isInterrupted }
 			val iden = p2p.getIdentityByKey(command.identityKey)
 				?: throw IllegalStateException("No identity found for ${command.identityKey}")
 			val peer = p2p.getPeerByKey(command.peerKey)
@@ -83,7 +84,13 @@ class CommandQueue(
 					onCommandUpdated?.invoke(command)
 
 					val textContent = TextContent(payload.text)
-					p2p.pkeEncrypt(textContent, iden, peer, timestamp = command.sentTimestamp)
+					p2p.pkeEncrypt(
+						textContent,
+						iden,
+						peer,
+						timestamp = command.sentTimestamp,
+						isCancelled = isCmdCancelled
+					)
 				}
 
 				is CommandPayload.FilePayload -> {
@@ -103,7 +110,8 @@ class CommandQueue(
 								command.progress = pct
 								command.statusMessage = statusMsg
 								onCommandUpdated?.invoke(command)
-							}
+							},
+							isCancelled = isCmdCancelled
 						)
 					} finally {
 						if (payload.stagedFile.exists()) {
@@ -134,7 +142,8 @@ class CommandQueue(
 							command.progress = scaled
 							command.statusMessage = statusMsg
 							onCommandUpdated?.invoke(command)
-						}
+						},
+						isCancelled = isCmdCancelled
 					)
 				}
 
@@ -156,10 +165,20 @@ class CommandQueue(
 					command.statusMessage = "Encrypting forward message..."
 					onCommandUpdated?.invoke(command)
 
-					p2p.pkeEncrypt(wrappedContent, iden, peer, timestamp = command.sentTimestamp)
+					p2p.pkeEncrypt(
+						wrappedContent,
+						iden,
+						peer,
+						timestamp = command.sentTimestamp,
+						isCancelled = isCmdCancelled
+					)
 				}
 			}
 
+			if (command.status == CommandStatus.CANCELLED) {
+				p2p.deleteMessage(encKey)
+				return
+			}
 			p2p.pushNewMessage(encKey)
 			onMessageCreated?.invoke(encKey)
 			command.resultKey = encKey
@@ -167,7 +186,15 @@ class CommandQueue(
 			command.progress = 100
 			command.statusMessage = "Completed"
 			stateManager?.onMessagesChanged()
+		} catch (_: CancellationException) {
+			if (command.status != CommandStatus.CANCELLED) {
+				command.status = CommandStatus.CANCELLED
+				command.statusMessage = "Cancelled"
+			}
 		} catch (e: Exception) {
+			if (command.status == CommandStatus.CANCELLED) {
+				return
+			}
 			log("Command ${command.id} (${command.type}) failed: ${e.message}")
 			command.status = CommandStatus.FAILED
 			command.error = e.message ?: "Execution failed"

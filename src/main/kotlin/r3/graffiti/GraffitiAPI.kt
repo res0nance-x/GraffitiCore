@@ -1046,7 +1046,11 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 	private fun setQuota(header: JSONObject): Content {
 		val quotaStr = header.getString("quota")
 		val quota = quotaStr.toLongOrNull() ?: return err("Invalid 'quota' parameter")
+		val beforeCount = p2p.listAllMeta().size
 		p2p.setQuotaBytes(quota)
+		if (p2p.listAllMeta().size != beforeCount) {
+			stateManager.onMessagesChanged()
+		}
 		return ok()
 	}
 

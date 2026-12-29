@@ -2,7 +2,7 @@
  * Network section — discovery, active connections, server management.
  */
 
-import {onSectionShow, onWsEvent, onWsOpen} from './app.js';
+import {onSectionShow, onWsClose, onWsEvent, onWsOpen} from './app.js';
 import {graffiti, NodeStateEntry} from './graffiti-api.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -414,6 +414,19 @@ onWsEvent('discover_done', () => {
    const status = discStatus();
    status.textContent = `Found ${discovered.size} node${discovered.size !== 1 ? 's' : ''}.`;
    status.hidden = false;
+});
+
+onWsClose(() => {
+   const btn = btnDiscover();
+   if (btn && btn.disabled) {
+      btn.disabled = false;
+      btn.innerHTML = '<span class="material-symbols-outlined" style="font-size: 1.1rem;">search</span> Discover';
+      const status = discStatus();
+      if (status) {
+         status.textContent = 'Discovery interrupted — tap Discover to retry.';
+         status.hidden = false;
+      }
+   }
 });
 
 

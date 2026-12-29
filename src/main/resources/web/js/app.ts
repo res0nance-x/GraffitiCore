@@ -5,11 +5,20 @@
 type SectionHandler = () => void | Promise<void>;
 type WsEventHandler = (msg: Record<string, unknown>) => void | Promise<void>;
 type WsOpenHandler = () => void | Promise<void>;
+type WsCloseHandler = () => void | Promise<void>;
 
 const sectionHandlers = new Map<string, SectionHandler[]>();
 const wsEventHandlers = new Map<string, WsEventHandler[]>();
 const wsOpenHandlers: WsOpenHandler[] = [];
+const wsCloseHandlers: WsCloseHandler[] = [];
 let isWsOpen = false;
+
+/**
+ * Register a callback that runs when the WebSocket connection closes.
+ */
+export function onWsClose(fn: WsCloseHandler): void {
+   wsCloseHandlers.push(fn);
+}
 
 /**
  * Register a callback that runs when the WebSocket connection is opened.
@@ -157,6 +166,9 @@ export function initWebSocketClient(): void {
       console.warn('WebSocket closed — reconnecting in 3 s');
       isWsOpen = false;
       if (activeSocket === socket) activeSocket = null;
+      for (const handler of wsCloseHandlers) {
+         Promise.resolve(handler()).catch(e => console.error('Error in WS close handler:', e));
+      }
       if (reconnectTimer === null) {
          reconnectTimer = window.setTimeout(() => {
             reconnectTimer = null;

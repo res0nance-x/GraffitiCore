@@ -123,7 +123,8 @@ class GraffitiIndexStore(val graffitiDir: File) {
 
 	private fun loadDeletedIndex(deletedCache: MutableSet<EncryptedMetaKey>): Boolean = synchronized(deletedIndexLock) {
 		if (!deletedIndexFile.exists()) return false
-		return runCatching {
+		var hadTruncatedTail = false
+		val ok = runCatching {
 			deletedIndexFile.inputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { bis ->
 				DataInputStream(bis).use { dis ->
 					val magic = dis.readInt()
@@ -140,6 +141,7 @@ class GraffitiIndexStore(val graffitiDir: File) {
 							deletedCache.add(EncryptedMetaKey(keyBuf.copyOf()))
 						}
 					} catch (_: EOFException) {
+						hadTruncatedTail = true
 					}
 				}
 			}
@@ -147,6 +149,10 @@ class GraffitiIndexStore(val graffitiDir: File) {
 		}.onFailure {
 			log("Failed to load deleted.idx, rebuilding from directory: ${it.message}")
 		}.getOrDefault(false)
+		if (ok && hadTruncatedTail) {
+			saveDeletedIndex(deletedCache)
+		}
+		return ok
 	}
 
 	fun saveDeletedIndex(deletedCache: Set<EncryptedMetaKey>) {
@@ -310,6 +316,7 @@ class GraffitiIndexStore(val graffitiDir: File) {
 	): Boolean {
 		if (!file.exists()) return false
 		var staleCount = 0
+		var hadTruncatedTail = false
 		val ok = runCatching {
 			file.inputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { bis ->
 				DataInputStream(bis).use { dis ->
@@ -318,12 +325,13 @@ class GraffitiIndexStore(val graffitiDir: File) {
 					val version = dis.readShort()
 					if (version != INDEX_VERSION) throw IOException("Unsupported meta.idx version: $version")
 					try {
+						val tsBuf = ByteArray(8)
 						while (true) {
-							val arrivalTime = try {
-								dis.readLong()
-							} catch (_: EOFException) {
-								break
-							}
+							val first = dis.read()
+							if (first < 0) break
+							tsBuf[0] = first.toByte()
+							dis.readFully(tsBuf, 1, 7)
+							val arrivalTime = tsBuf.toDataInputStream().readLong()
 							val dataLen = dis.readInt()
 							if (dataLen !in 1..MAX_META_ENTRY_BYTES) {
 								throw IOException("Invalid meta entry length in meta.idx: $dataLen")
@@ -343,6 +351,7 @@ class GraffitiIndexStore(val graffitiDir: File) {
 							}
 						}
 					} catch (_: EOFException) {
+						hadTruncatedTail = true
 						staleCount++
 					}
 				}
@@ -352,7 +361,7 @@ class GraffitiIndexStore(val graffitiDir: File) {
 			log("Failed to load meta index from ${file.name}: ${it.message}")
 		}.getOrDefault(false)
 
-		if (ok && staleCount >= META_INDEX_COMPACT_THRESHOLD) {
+		if (ok && (hadTruncatedTail || staleCount >= META_INDEX_COMPACT_THRESHOLD)) {
 			saveMetaIndex(metaCache, metaTimeCache, deletedCache, uncompactedDeletes)
 		} else if (ok && staleCount > 0) {
 			uncompactedDeletes.set(staleCount)
@@ -512,7 +521,7 @@ class GraffitiIndexStore(val graffitiDir: File) {
 				try {
 					val peer = entry.createInputStream().use { Peer.read(DataInputStream(it)) }
 					if (p2p.getPeerByKey(peer.key) == null) {
-						p2p.savePeer(peer)
+						p2p.savePeer(peer, resetQueryTimes = false)
 						importedPeers++
 					}
 				} catch (e: Exception) {
@@ -568,6 +577,11 @@ class GraffitiIndexStore(val graffitiDir: File) {
 					val eMeta = DataInputStream(ByteArrayInputStream(metaBytes)).use { EncryptedContentMetaData.read(it) }
 					if (eMeta.key != key) {
 						log("Key mismatch for portable meta: expected $key but got ${eMeta.key}")
+						skippedMessages++
+						continue
+					}
+					if (eMeta.author.arr.contentEquals(eMeta.recipient.arr)) {
+						log("Rejecting portable meta $key: author and recipient are the same")
 						skippedMessages++
 						continue
 					}
@@ -638,6 +652,11 @@ class GraffitiIndexStore(val graffitiDir: File) {
 				importedMessages++
 				newlyImportedKeys.add(key)
 			}
+		}
+
+		if (importedPeers > 0) {
+			p2p.resetPeerQueryTimes()
+			p2p.syncAllConnectedNodes()
 		}
 
 		if (newlyImportedKeys.isNotEmpty()) {

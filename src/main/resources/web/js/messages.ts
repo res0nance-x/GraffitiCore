@@ -780,9 +780,14 @@ async function refreshMessages(): Promise<void> {
       for (const m of messages) {
          allKnownMessageKeys.add(m.key);
          const cachedMeta = metaCache.get(m.key);
-         if (cachedMeta && m.hasContent !== undefined && cachedMeta.hasContent !== m.hasContent) {
-            cachedMeta.hasContent = m.hasContent;
-            evictCachedElement(m.key);
+         if (cachedMeta) {
+            if (m.hasContent !== undefined && cachedMeta.hasContent !== m.hasContent) {
+               cachedMeta.hasContent = m.hasContent;
+               evictCachedElement(m.key);
+            }
+            if (m.ignored !== undefined && cachedMeta.ignored !== m.ignored) {
+               cachedMeta.ignored = m.ignored;
+            }
          }
       }
       const currentSelected = toField?.value ?? '';

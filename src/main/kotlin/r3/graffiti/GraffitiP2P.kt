@@ -114,6 +114,8 @@ class GraffitiP2P(
 		const val BACKGROUND_SYNC_INTERVAL_MS = 15 * 60 * 1000L // reconnect every 15 minutes in background mode
 		const val MAX_STREAM_SIZE = 100 * 1024 * 1024 * 1024L // 100 GB
 		const val DEFAULT_STREAM_TIMEOUT_MS = 300_000L // 5 minutes
+		const val CONNECT_TIMEOUT_MS = 10_000
+		const val STALE_PEER_REQUEST_MS = 30_000L
 		const val SMALL_CONTENT_THRESHOLD_BYTES = 256L
 		const val MAX_SMALL_CONTENT_ITEMS = 10000
 		const val MAGIC_META_INDEX = GraffitiIndexStore.MAGIC_META_INDEX
@@ -135,7 +137,19 @@ class GraffitiP2P(
 	private val ignoredIdentitiesCache = ConcurrentHashMap.newKeySet<IdentityKey>()
 	private val ignoredContentCache = ConcurrentHashMap.newKeySet<EncryptedMetaKey>()
 	private val uncompactedDeletes = AtomicInteger(0)
-	private val activeStreamVerifiers = ConcurrentHashMap<EncryptedMetaKey, StreamingHashVerifier>()
+	private val messageCommitLock = Any()
+	private data class ActiveStreamState(
+		val key: EncryptedMetaKey,
+		val node: TCPNode,
+		val verifier: StreamingHashVerifier?,
+		val tempFile: File,
+		val isResumed: Boolean,
+		val isPartFile: Boolean,
+		val ignoreDuplicate: Boolean = false
+	)
+	private val activeDownloadFiles = ConcurrentHashMap<File, ActiveStreamState>()
+	private val activePartKeys = ConcurrentHashMap<EncryptedMetaKey, TCPNode>()
+	private val activeEncryptTimestamps = ConcurrentHashMap<Any, Long>()
 	private val contentSenderExecutor = Executors.newCachedThreadPool { r ->
 		Thread(r, "Graffiti-ContentSender").apply { isDaemon = true }
 	}
@@ -213,6 +227,7 @@ class GraffitiP2P(
 	// ── Message Arrival Ordering ──────────────────────────────────────────────
 	private val lastAssignedTimestamp = AtomicLong(0L)
 	private val maxServedServerTime = AtomicLong(0L)
+	private val queryTimeResetEpoch = AtomicLong(0L)
 	val queryOrderTimestamps = ConcurrentHashMap<EncryptedMetaKey, Long>()
 
 	fun nextMonotonicTimestamp(): Long {
@@ -387,12 +402,15 @@ class GraffitiP2P(
 		val currentTs = nextMonotonicTimestamp()
 		var serverTime = currentTs
 		activeWatermarkSupplier?.invoke()?.let { cmdWm ->
-			serverTime = minOf(serverTime, cmdWm)
+			serverTime = minOf(serverTime, (cmdWm - 1L).coerceAtLeast(0L))
+		}
+		activeEncryptTimestamps.values.minOrNull()?.let { encWm ->
+			serverTime = minOf(serverTime, (encWm - 1L).coerceAtLeast(0L))
 		}
 		val now = System.currentTimeMillis()
 		var minInFlight: Long? = null
 		pendingContentRequests.forEach { (key, since) ->
-			if ((now - since) < 30_000L) {
+			if ((now - since) < 30_000L || hasActiveReceiveStream(key)) {
 				val ts = queryOrderTimestamps[key]
 				val cur = minInFlight
 				if (ts != null && (cur == null || ts < cur)) {
@@ -419,32 +437,47 @@ class GraffitiP2P(
 		return clamped
 	}
 
+	private fun hasActiveReceiveStream(key: EncryptedMetaKey): Boolean {
+		val holder = activePartKeys[key] ?: return false
+		return !holder.isClosed()
+	}
+
 	private fun handleQueryMessage(node: TCPNode, rawHead: ByteArray) {
 		val msg = QueryMessage.read(rawHead.toDataInputStream())
 		nodeQueryMap[node] = msg
 		val isAskingAll = msg.isAskingAllRecipients()
 		val serverTime = computeServerTime()
-		val metaList = mutableListOf<Pair<EncryptedContentMetaData, Long>>()
-		metaCache.values.forEach { eMeta ->
-			val msgTime = metaTimeCache[eMeta.key] ?: 0L
-			if (msg.queryTime > 0L && msgTime <= msg.queryTime) return@forEach
-			if (isAskingAll && isIgnoredForRelay(eMeta)) return@forEach
-			if (!msg.matches(eMeta)) return@forEach
-			val contentExists =
-				smallContentCache.containsKey(eMeta.key) || File(contentDir, "${eMeta.key}").exists()
-			if (contentExists) metaList.add(eMeta to msgTime)
+		contentSenderExecutor.execute {
+			try {
+				if (node.isClosed()) return@execute
+				val metaList = mutableListOf<Pair<EncryptedContentMetaData, Long>>()
+				metaCache.values.forEach { eMeta ->
+					if (isMessageDeleted(eMeta.key)) return@forEach
+					val msgTime = metaTimeCache[eMeta.key] ?: 0L
+					if (msg.queryTime > 0L && msgTime <= msg.queryTime) return@forEach
+					if (isAskingAll && isIgnoredForRelay(eMeta)) return@forEach
+					if (!msg.matches(eMeta)) return@forEach
+					val contentExists =
+						smallContentCache.containsKey(eMeta.key) || File(contentDir, "${eMeta.key}").exists()
+					if (contentExists) metaList.add(eMeta to msgTime)
+				}
+				if (node.isClosed()) return@execute
+				metaList.sortBy { it.second }
+				node.send(
+					QueryResponseMessage(serverTime).serialize(),
+					ListWritable(metaList.map { (eMeta, _) -> eMeta.toHeader(getContentSize(eMeta.key)) }).serialize()
+				)
+				debug("Query from ${node.remoteAddress} (since=${msg.queryTime}): returning ${metaList.size} metadata items (out of ${metaCache.size})")
+			} catch (e: Exception) {
+				logNodeError(node, "Error serving QueryMessage: ${e.message}")
+			}
 		}
-		metaList.sortBy { it.second }
-		node.send(
-			QueryResponseMessage(serverTime).serialize(),
-			ListWritable(metaList.map { (eMeta, _) -> eMeta.toHeader(getContentSize(eMeta.key)) }).serialize()
-		)
-		debug("Query from ${node.remoteAddress} (since=${msg.queryTime}): returning ${metaList.size} metadata items (out of ${metaCache.size})")
 	}
 
 	private fun handleQueryResponseMessage(node: TCPNode, rawHead: ByteArray, file: File?) {
 		val resp = QueryResponseMessage.read(rawHead.toDataInputStream())
 		val serverTime = resp.serverTime
+		val batchEpoch = queryTimeResetEpoch.get()
 		if (file == null) return
 		val headerList = file.toDataInputStream().use { dis ->
 			ListWritable.read(dis, EncryptedContentHeader::read).list
@@ -494,12 +527,13 @@ class GraffitiP2P(
 				}
 			}
 
-			queryOrderTimestamps.computeIfAbsent(msgHeader.key) { nextMonotonicTimestamp() }
 			val now = System.currentTimeMillis()
 			val pendingSince = pendingContentRequests[msgHeader.key]
-			val isPending = pendingSince != null && (now - pendingSince) < 30_000L
+			val isActiveStream = hasActiveReceiveStream(msgHeader.key)
+			val isPending = isActiveStream || (pendingSince != null && (now - pendingSince) < 30_000L)
 			if (isPending) {
-				if (inFlightNodeRequests[msgHeader.key] != node) {
+				val owner = activePartKeys[msgHeader.key] ?: inFlightNodeRequests[msgHeader.key]
+				if (owner != node) {
 					skippedPendingOnOtherNode = true
 				}
 				return@forEach
@@ -507,10 +541,19 @@ class GraffitiP2P(
 			val authorPeer = getPeerByKey(msgHeader.author)
 			val isLargeForClient = !relayEnabled && autoDownloadThresholdBytes > 0L && msgHeader.contentLength > autoDownloadThresholdBytes
 			if (authorPeer == null) {
-				pendingPeerContent.computeIfAbsent(msgHeader.author) { ConcurrentHashMap() }[msgHeader.key] = node
+				val existingMap = pendingPeerContent.computeIfAbsent(msgHeader.author) { ConcurrentHashMap() }
+				val existingNode = existingMap[msgHeader.key]
+				if (existingNode != null && !existingNode.isClosed() && existingNode != node) {
+					skippedPendingOnOtherNode = true
+					return@forEach
+				}
+				queryOrderTimestamps.computeIfAbsent(msgHeader.key) { nextMonotonicTimestamp() }
+				existingMap[msgHeader.key] = node
+				pendingPeerRequestTimes.putIfAbsent(msgHeader.author, now)
 				wantPeers.add(msgHeader.author)
 				wantPeerContentKeys.add(msgHeader.key)
 			} else {
+				queryOrderTimestamps.computeIfAbsent(msgHeader.key) { nextMonotonicTimestamp() }
 				pendingContentRequests[msgHeader.key] = now
 				inFlightNodeRequests[msgHeader.key] = node
 				if (isLargeForClient) {
@@ -535,14 +578,11 @@ class GraffitiP2P(
 		}
 
 		if (!skippedPendingOnOtherNode && serverTime > 0L) {
-			if (wantContent.isEmpty() && wantPeers.isEmpty() && wantMeta.isEmpty()) {
-				setPeerQueryTime(node, serverTime)
+			val newPending = wantContent + wantMeta + wantPeerContentKeys
+			if (newPending.isEmpty()) {
+				commitOrDeferWatermark(node, serverTime, batchEpoch)
 			} else {
-				pendingBatchWatermark[node] = maxOf(pendingBatchWatermark[node] ?: 0L, serverTime)
-				val set = batchPendingKeys.computeIfAbsent(node) { ConcurrentHashMap.newKeySet() }
-				set.addAll(wantContent)
-				set.addAll(wantMeta)
-				set.addAll(wantPeerContentKeys)
+				registerPendingBatch(node, serverTime, batchEpoch, newPending)
 			}
 		} else if (skippedPendingOnOtherNode) {
 			debug("Deferring watermark update for ${node.remoteAddress}: one or more headers are in flight on another node")
@@ -594,12 +634,7 @@ class GraffitiP2P(
 						} else if (contentFile != null) {
 							if (validOffset > 0L) {
 								contentFile.inputStream().buffered(DEFAULT_COPY_BUFFER_SIZE).use { istream ->
-									var toSkip = validOffset
-									while (toSkip > 0L) {
-										val skipped = istream.skip(toSkip)
-										if (skipped <= 0L) break
-										toSkip -= skipped
-									}
+									istream.skipFullBytes(validOffset)
 									node.send(EncryptedContentMessage(eMeta, fileSize, validOffset).serialize(), istream)
 								}
 							} else {
@@ -620,12 +655,14 @@ class GraffitiP2P(
 		debug("Received ContentNotFound from ${node.remoteAddress} for ${msg.keys.size} key(s)")
 		msg.keys.forEach { key ->
 			contentHolders[key]?.remove(node)
+			markBatchKeyComplete(node, key)
 			val attempt = activeDownloadAttempts[key]
 			if (attempt != null && attempt.currentNode == node && !attempt.streamStarted) {
 				tryNextNodeForDownload(key)
 			} else if (inFlightNodeRequests[key] == node) {
 				inFlightNodeRequests.remove(key)
 				pendingContentRequests.remove(key)
+				queryOrderTimestamps.remove(key)
 			}
 		}
 	}
@@ -651,22 +688,95 @@ class GraffitiP2P(
 		}
 	}
 
-	private fun markBatchKeyComplete(node: TCPNode, key: EncryptedMetaKey) {
-		val pending = batchPendingKeys[node] ?: return
-		pending.remove(key)
-		if (pending.isEmpty()) {
-			if (batchPendingKeys.remove(node, pending)) {
-				val time = pendingBatchWatermark.remove(node) ?: 0L
-				if (time > 0L) setPeerQueryTime(node, time)
+	private fun registerPendingBatch(
+		node: TCPNode,
+		serverTime: Long,
+		epoch: Long,
+		keys: Collection<EncryptedMetaKey>
+	) {
+		if (keys.isEmpty()) {
+			commitOrDeferWatermark(node, serverTime, epoch)
+			return
+		}
+		synchronized(batchLock) {
+			if (epoch != queryTimeResetEpoch.get()) return
+			val existing = pendingBatches[node]
+			if (existing != null && existing.epoch == epoch) {
+				existing.watermark = maxOf(existing.watermark, serverTime)
+				existing.keys.addAll(keys)
+			} else {
+				pendingBatches[node] = PendingBatch(
+					watermark = serverTime,
+					epoch = epoch,
+					keys = ConcurrentHashMap.newKeySet<EncryptedMetaKey>().apply { addAll(keys) }
+				)
 			}
 		}
 	}
 
-	private fun completeInFlightKey(node: TCPNode, eMeta: EncryptedContentMetaData) {
+	private fun commitOrDeferWatermark(node: TCPNode, serverTime: Long, epoch: Long) {
+		var commitTime = 0L
+		synchronized(batchLock) {
+			if (epoch != queryTimeResetEpoch.get()) return
+			val existing = pendingBatches[node]
+			if (existing != null && existing.epoch == epoch && existing.keys.isNotEmpty()) {
+				existing.watermark = maxOf(existing.watermark, serverTime)
+				return
+			}
+			pendingBatches.remove(node)
+			commitTime = serverTime
+		}
+		if (commitTime > 0L && epoch == queryTimeResetEpoch.get()) {
+			setPeerQueryTime(node, commitTime)
+		}
+	}
+
+	private fun markBatchKeyComplete(node: TCPNode, key: EncryptedMetaKey) {
+		var commitTime = 0L
+		var commitEpoch = 0L
+		synchronized(batchLock) {
+			val batch = pendingBatches[node] ?: return
+			batch.keys.remove(key)
+			if (batch.keys.isEmpty()) {
+				pendingBatches.remove(node)
+				if (batch.epoch == queryTimeResetEpoch.get() && batch.watermark > 0L) {
+					commitTime = batch.watermark
+					commitEpoch = batch.epoch
+				}
+			}
+		}
+		if (commitTime > 0L && commitEpoch == queryTimeResetEpoch.get()) {
+			setPeerQueryTime(node, commitTime)
+		}
+	}
+
+	private fun markKeyCompleteAcrossAllBatches(key: EncryptedMetaKey) {
+		val toCommit = mutableListOf<Triple<TCPNode, Long, Long>>()
+		synchronized(batchLock) {
+			val currentEpoch = queryTimeResetEpoch.get()
+			val iter = pendingBatches.entries.iterator()
+			while (iter.hasNext()) {
+				val (node, batch) = iter.next()
+				if (batch.keys.remove(key) && batch.keys.isEmpty()) {
+					iter.remove()
+					if (batch.epoch == currentEpoch && batch.watermark > 0L) {
+						toCommit.add(Triple(node, batch.watermark, batch.epoch))
+					}
+				}
+			}
+		}
+		val currentEpoch = queryTimeResetEpoch.get()
+		for ((node, time, epoch) in toCommit) {
+			if (epoch == currentEpoch) {
+				setPeerQueryTime(node, time)
+			}
+		}
+	}
+
+	private fun completeInFlightKeyLocked(node: TCPNode, eMeta: EncryptedContentMetaData): Boolean {
 		contentHolders.computeIfAbsent(eMeta.key) { ConcurrentHashMap.newKeySet() }.add(node)
 		pendingContentRequests.remove(eMeta.key)
 		inFlightNodeRequests.remove(eMeta.key)
-		markBatchKeyComplete(node, eMeta.key)
 		val isNew = !metaCache.containsKey(eMeta.key)
 		metaCache[eMeta.key] = eMeta
 		if (isNew) {
@@ -682,51 +792,97 @@ class GraffitiP2P(
 		} else {
 			queryOrderTimestamps.remove(eMeta.key)
 		}
+		return isNew
+	}
+
+	private fun completeInFlightKey(node: TCPNode, eMeta: EncryptedContentMetaData) {
+		synchronized(messageCommitLock) {
+			completeInFlightKeyLocked(node, eMeta)
+		}
+		markKeyCompleteAcrossAllBatches(eMeta.key)
 	}
 
 	private fun handleEncryptedMetaMessage(node: TCPNode, rawHead: ByteArray) {
 		val msg = EncryptedMetaMessage.read(rawHead.toDataInputStream())
 		val eMeta = msg.eMeta
 		if (isMessageDeleted(eMeta.key)) {
+			markKeyCompleteAcrossAllBatches(eMeta.key)
 			debug("Ignoring meta ${eMeta.key.name} from ${node.remoteAddress}: key is deleted")
+			return
+		}
+		if (eMeta.author.arr.contentEquals(eMeta.recipient.arr)) {
+			markBatchKeyComplete(node, eMeta.key)
+			debug("Ignoring meta ${eMeta.key.name} from ${node.remoteAddress}: author and recipient are the same")
 			return
 		}
 		val peer = getPeerByKey(eMeta.author)
 		if (peer == null) {
+			markBatchKeyComplete(node, eMeta.key)
 			debug("Author peer ${eMeta.author.name} not found for meta ${eMeta.key.name}")
 		} else if (!eMeta.verify(peer)) {
+			markBatchKeyComplete(node, eMeta.key)
 			logNodeError(node, "Invalid signature for meta ${eMeta.key.name}")
 		} else {
-			val wasNew = !metaCache.containsKey(eMeta.key)
-			completeInFlightKey(node, eMeta)
-			if (wasNew) {
+			var wasNew = false
+			var deletedDuringCommit = false
+			synchronized(messageCommitLock) {
+				if (isMessageDeleted(eMeta.key)) {
+					deletedDuringCommit = true
+				} else {
+					wasNew = completeInFlightKeyLocked(node, eMeta)
+				}
+			}
+			markKeyCompleteAcrossAllBatches(eMeta.key)
+			if (!deletedDuringCommit && wasNew) {
 				notifyMessageReceived(eMeta.key)
 			}
 		}
 	}
 
+	private fun releaseStreamState(file: File?): ActiveStreamState? {
+		if (file == null) return null
+		val state = activeDownloadFiles.remove(file) ?: return null
+		if (state.isPartFile) {
+			activePartKeys.remove(state.key, state.node)
+		}
+		return state
+	}
+
 	private fun handleEncryptedContentMessage(node: TCPNode, rawHead: ByteArray, file: File?) {
 		val contentMessage = EncryptedContentMessage.read(rawHead.toDataInputStream())
 		val eMeta = contentMessage.eMeta
+		val streamState = releaseStreamState(file)
 		if (file == null) return
-		if (isMessageDeleted(eMeta.key)) {
+		if (streamState?.ignoreDuplicate == true) {
+			streamState.verifier?.close()
 			file.delete()
+			debug("Ignoring duplicate concurrent resumed stream for ${eMeta.key.name} from ${node.remoteAddress}")
+			return
+		}
+		if (isMessageDeleted(eMeta.key)) {
+			streamState?.verifier?.close()
+			file.delete()
+			markKeyCompleteAcrossAllBatches(eMeta.key)
 			debug("Ignoring content ${eMeta.key.name} from ${node.remoteAddress}: key is deleted")
 			return
 		}
 		if (eMeta.author.arr.contentEquals(eMeta.recipient.arr)) {
+			streamState?.verifier?.close()
 			file.delete()
+			markBatchKeyComplete(node, eMeta.key)
 			debug("Ignoring content ${eMeta.key.name} from ${node.remoteAddress}: author and recipient are the same")
 			return
 		}
 		val peer = getPeerByKey(eMeta.author)
 		if (peer == null) {
+			streamState?.verifier?.close()
 			file.delete()
+			markBatchKeyComplete(node, eMeta.key)
 			logNodeError(node, "Author peer ${eMeta.author.name} not found for content ${eMeta.key.name}")
 			return
 		}
 		val identity = getIdentityByKey(eMeta.recipient)
-		val verifier = activeStreamVerifiers.remove(eMeta.key)
+		val verifier = streamState?.verifier
 		val valid = if (verifier != null) {
 			try {
 				val hashOk = verifier.finish()
@@ -763,32 +919,52 @@ class GraffitiP2P(
 			logNodeError(node, "Invalid content: signature or hash mismatch for ${eMeta.key.name}")
 			if (activeDownloadAttempts[eMeta.key]?.currentNode == node) {
 				tryNextNodeForDownload(eMeta.key)
+			} else {
+				markBatchKeyComplete(node, eMeta.key)
 			}
 			return
 		}
 		val destFile = File(contentDir, "${eMeta.key}").consistentFile()
 		val fileSize = file.length()
-		val moved = if (file.renameTo(destFile)) {
-			true
-		} else {
-			try {
-				file.copyTo(destFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
-				file.delete()
-				true
-			} catch (e: Exception) {
-				logNodeError(node, "Failed to move content file for ${eMeta.key.name}: ${e.message}")
-				false
+		var moved = false
+		var deletedDuringCommit = false
+		synchronized(messageCommitLock) {
+			if (isMessageDeleted(eMeta.key)) {
+				deletedDuringCommit = true
+			} else {
+				val prevSize = if (destFile.exists()) destFile.length() else 0L
+				moved = if (file.renameTo(destFile)) {
+					true
+				} else {
+					try {
+						file.copyTo(destFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
+						file.delete()
+						true
+					} catch (e: Exception) {
+						logNodeError(node, "Failed to move content file for ${eMeta.key.name}: ${e.message}")
+						false
+					}
+				}
+				if (moved) {
+					totalContentSize.addAndGet(fileSize - prevSize)
+					if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
+						runCatching { smallContentCache[eMeta.key] = destFile.readBytes() }
+					}
+					activeDownloadAttempts.remove(eMeta.key)
+					completeInFlightKeyLocked(node, eMeta)
+				}
 			}
 		}
+		if (deletedDuringCommit) {
+			file.delete()
+			markKeyCompleteAcrossAllBatches(eMeta.key)
+			debug("Discarding content ${eMeta.key.name} from ${node.remoteAddress}: deleted during commit")
+			return
+		}
 		if (moved) {
-			totalContentSize.addAndGet(fileSize)
 			checkAndEnforceQuota()
-			if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
-				smallContentCache[eMeta.key] = destFile.readBytes()
-			}
 			logIncoming(node, eMeta.key.name, fileSize)
-			activeDownloadAttempts.remove(eMeta.key)
-			completeInFlightKey(node, eMeta)
+			markKeyCompleteAcrossAllBatches(eMeta.key)
 			notifyMessageReceived(eMeta.key)
 			if (relayEnabled) {
 				pushNewMessage(eMeta.key, excludeNode = node)
@@ -931,6 +1107,7 @@ class GraffitiP2P(
 				notifyPeerReceived(peer)
 			}
 			val pendingMap = pendingPeerContent.remove(peer.key)
+			pendingPeerRequestTimes.remove(peer.key)
 			if (pendingMap != null) {
 				val nodeKeys = mutableMapOf<TCPNode, MutableList<EncryptedMetaKey>>()
 				val now = System.currentTimeMillis()
@@ -945,9 +1122,11 @@ class GraffitiP2P(
 							inFlightNodeRequests[metaKey] = activeNode
 							nodeKeys.computeIfAbsent(activeNode) { mutableListOf() }.add(metaKey)
 						} else {
-							markBatchKeyComplete(targetNode, metaKey)
+							markKeyCompleteAcrossAllBatches(metaKey)
 						}
 					} else if (isMessageDeleted(metaKey)) {
+						markKeyCompleteAcrossAllBatches(metaKey)
+					} else {
 						markBatchKeyComplete(targetNode, metaKey)
 					}
 				}
@@ -974,6 +1153,7 @@ class GraffitiP2P(
 					if (type == EncryptedContentMessage.type) {
 						val totalLength = dis.readLong()
 						val eMeta = EncryptedContentMetaData.read(dis)
+						pendingContentRequests[eMeta.key] = System.currentTimeMillis()
 						onContentProgress?.invoke(eMeta.key, bytesWritten, totalLength)
 					}
 				}
@@ -993,73 +1173,82 @@ class GraffitiP2P(
 	}
 
 	fun getTCPNode(addr: InetSocketAddress, autoSync: Boolean = true): TCPNode {
-		val node = connectionMap[addr]
-		if (node != null && !node.isClosed()) {
+		val existing = connectionMap[addr]
+		if (existing != null && !existing.isClosed()) {
 			pendingReconnects.remove(addr)
 			outboundTargets[addr] = autoSync
-			return node
+			return existing
 		}
-		explicitlyDisconnected.remove(addr)
-		outboundTargets[addr] = autoSync
-		val socket = Socket()
-		try {
-			socket.tcpNoDelay = true
-		} catch (_: Exception) {}
-		socket.connect(addr)
-		pendingReconnects.remove(addr)
-		val newNode = TCPNode(socket, blockHandler)
-		newNode.bridgeBlockInterceptor = bridgeManager::handleBridgeRawBlock
-		newNode.onTransferStateChanged = {
-			checkAndNotifyTransferState()
-			wakeReconnectManager()
-		}
-		newNode.onClose = {
-			val alias = nodePeerMap[newNode]?.key?.name ?: "unknown"
-			val wasRelay = nodeRelayMap[newNode] == true
-			logDisconnected(newNode, alias)
-			connectionMap.remove(addr)
-			cleanupNodeState(newNode)
-			checkAndNotifyTransferState()
-			notifyNodeDisconnected(newNode)
-
-			if (!explicitlyDisconnected.remove(addr) && outboundTargets.containsKey(addr)) {
-				val now = System.currentTimeMillis()
-				val useBackgroundBackoff = backgroundMode && !isPinnedPortalAddress(addr)
-				val delayMs = if (useBackgroundBackoff) BACKGROUND_SYNC_INTERVAL_MS else 2000L
-				pendingReconnects.compute(addr) { _, existing ->
-					if (existing != null && useBackgroundBackoff) {
-						existing.apply {
-							nextAttemptMs = now + BACKGROUND_SYNC_INTERVAL_MS
-							attemptCount = 0
-						}
-					} else {
-						if (!useBackgroundBackoff) {
-							log("Scheduling auto-reconnect for $addr (first attempt in ${delayMs / 1000}s)")
-						}
-						ReconnectTarget(
-							addr = addr,
-							firstFailedAtMs = now,
-							nextAttemptMs = now + delayMs,
-							attemptCount = 0,
-							isRelay = wasRelay,
-							autoSync = outboundTargets[addr] ?: autoSync
-						)
-					}
-				}
+		val lock = connectLocks.computeIfAbsent(addr) { Any() }
+		return synchronized(lock) {
+			val node = connectionMap[addr]
+			if (node != null && !node.isClosed()) {
+				pendingReconnects.remove(addr)
+				outboundTargets[addr] = autoSync
+				return@synchronized node
+			}
+			explicitlyDisconnected.remove(addr)
+			outboundTargets[addr] = autoSync
+			val socket = Socket()
+			try {
+				socket.tcpNoDelay = true
+			} catch (_: Exception) {}
+			socket.connect(addr, CONNECT_TIMEOUT_MS)
+			val newNode = TCPNode(socket, blockHandler)
+			newNode.bridgeBlockInterceptor = bridgeManager::handleBridgeRawBlock
+			newNode.onTransferStateChanged = {
+				checkAndNotifyTransferState()
 				wakeReconnectManager()
 			}
+			newNode.onClose = {
+				val alias = nodePeerMap[newNode]?.key?.name ?: "unknown"
+				val wasRelay = nodeRelayMap[newNode] == true
+				logDisconnected(newNode, alias)
+				connectionMap.remove(addr, newNode)
+				cleanupNodeState(newNode)
+				checkAndNotifyTransferState()
+				notifyNodeDisconnected(newNode)
+
+				if (!explicitlyDisconnected.remove(addr) && outboundTargets.containsKey(addr)) {
+					val now = System.currentTimeMillis()
+					val useBackgroundBackoff = backgroundMode && !isPinnedPortalAddress(addr)
+					val delayMs = if (useBackgroundBackoff) BACKGROUND_SYNC_INTERVAL_MS else 2000L
+					pendingReconnects.compute(addr) { _, cur ->
+						if (cur != null && useBackgroundBackoff) {
+							cur.apply {
+								nextAttemptMs = now + BACKGROUND_SYNC_INTERVAL_MS
+								attemptCount.set(0)
+							}
+						} else {
+							if (!useBackgroundBackoff) {
+								log("Scheduling auto-reconnect for $addr (first attempt in ${delayMs / 1000}s)")
+							}
+							ReconnectTarget(
+								addr = addr,
+								firstFailedAtMs = now,
+								nextAttemptMs = now + delayMs,
+								attemptCount = AtomicInteger(0),
+								isRelay = wasRelay,
+								autoSync = outboundTargets[addr] ?: autoSync
+							)
+						}
+					}
+					wakeReconnectManager()
+				}
+			}
+			connectionMap[addr] = newNode
+			pendingReconnects.remove(addr)
+			if (!autoSync) {
+				nodesWithoutAutoSync.add(newNode)
+			}
+			notifyNodeConnected(newNode, false)
+			sendChallenge(newNode)
+			wakePingManager()
+			if (backgroundMode) {
+				wakeReconnectManager()
+			}
+			newNode
 		}
-		connectionMap[addr] = newNode
-		if (!autoSync) {
-			nodesWithoutAutoSync.add(newNode)
-		}
-		notifyNodeConnected(newNode, false)
-		sendChallenge(newNode)
-		wakePingManager()
-		if (backgroundMode) {
-			wakeReconnectManager()
-		}
-		return newNode
 	}
 
 	fun disconnect(addr: InetSocketAddress) {
@@ -1152,6 +1341,8 @@ class GraffitiP2P(
 		restartDiscoveryServers()
 		if (enabled) {
 			queryAllFromConnectedNodes()
+		} else {
+			syncAllConnectedNodes()
 		}
 	}
 
@@ -1335,6 +1526,9 @@ class GraffitiP2P(
 		val removedEphemeral = ephemeralIdentities.removeIf { it.key == key }
 		val targetFile = File(identityDir, "$key")
 		val removedDisk = if (targetFile.exists()) targetFile.delete() else false
+		if ((removedEphemeral || removedDisk) && !relayEnabled) {
+			syncAllConnectedNodes()
+		}
 		return removedEphemeral || removedDisk
 	}
 
@@ -1355,12 +1549,16 @@ class GraffitiP2P(
 		}
 		peerCache.remove(key)
 		val file = findPeerFile(key)
-		return if (file != null) {
+		val removed = if (file != null) {
 			file.delete()
 		} else {
 			log("Peer file for key ${key.name} not found, cannot remove")
 			false
 		}
+		if (removed && whitelistEnabled && !relayEnabled) {
+			syncAllConnectedNodes()
+		}
+		return removed
 	}
 
 	fun pkeEncrypt(
@@ -1368,8 +1566,11 @@ class GraffitiP2P(
 		authorIdentity: Identity,
 		recipientPeer: Peer,
 		timestamp: Long = nextMonotonicTimestamp(),
-		onProgress: ((percent: Int, status: String) -> Unit)? = null
+		onProgress: ((percent: Int, status: String) -> Unit)? = null,
+		isCancelled: (() -> Boolean)? = null
 	): EncryptedMetaKey {
+		val encryptToken = Any()
+		activeEncryptTimestamps[encryptToken] = timestamp
 		onProgress?.invoke(5, "Encrypting content...")
 		val meta = ContentMeta(content)
 		val masterPass = Password256.createPassword()
@@ -1388,6 +1589,9 @@ class GraffitiP2P(
 								var bytesCopied = 0L
 								var lastReported = 5
 								while (true) {
+									if (isCancelled?.invoke() == true) {
+										throw java.util.concurrent.CancellationException("Encryption cancelled")
+									}
 									val read = inp.read(buffer)
 									if (read <= 0) break
 									encOut.write(buffer, 0, read)
@@ -1407,26 +1611,36 @@ class GraffitiP2P(
 			} finally {
 				seq.close()
 			}
+			if (isCancelled?.invoke() == true) {
+				throw java.util.concurrent.CancellationException("Encryption cancelled")
+			}
 			onProgress?.invoke(94, "Signing metadata...")
 
 			val contentKey = ContentKey(ciphertextMd.digest())
 			val eMeta = meta.encrypt(authorIdentity, recipientPeer, contentKey, masterPass)
 			val contentFile = File(contentDir, eMeta.key.toString()).consistentFile()
-			if (!tempContentFile.renameTo(contentFile)) {
-				tempContentFile.copyTo(contentFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
-				tempContentFile.delete()
-			}
-			onProgress?.invoke(98, "Finalizing message...")
+			val fileSize: Long
+			synchronized(messageCommitLock) {
+				if (isCancelled?.invoke() == true) {
+					throw java.util.concurrent.CancellationException("Encryption cancelled")
+				}
+				val prevSize = if (contentFile.exists()) contentFile.length() else 0L
+				if (!tempContentFile.renameTo(contentFile)) {
+					tempContentFile.copyTo(contentFile, overwrite = true, bufferSize = DEFAULT_COPY_BUFFER_SIZE)
+					tempContentFile.delete()
+				}
+				onProgress?.invoke(98, "Finalizing message...")
 
-			val fileSize = contentFile.length()
-			totalContentSize.addAndGet(fileSize)
-			val ts = timestamp
-			metaCache[eMeta.key] = eMeta
-			metaTimeCache[eMeta.key] = ts
-			appendMetaIndex(eMeta, ts)
-			decryptedMetaCache[eMeta.key] = Pair(meta, contentPass)
-			if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
-				smallContentCache[eMeta.key] = contentFile.readBytes()
+				fileSize = contentFile.length()
+				totalContentSize.addAndGet(fileSize - prevSize)
+				val ts = timestamp
+				metaCache[eMeta.key] = eMeta
+				metaTimeCache[eMeta.key] = ts
+				appendMetaIndex(eMeta, ts)
+				decryptedMetaCache[eMeta.key] = Pair(meta, contentPass)
+				if (fileSize <= SMALL_CONTENT_THRESHOLD_BYTES && smallContentCache.size < MAX_SMALL_CONTENT_ITEMS) {
+					smallContentCache[eMeta.key] = contentFile.readBytes()
+				}
 			}
 
 			checkAndEnforceQuota()
@@ -1434,6 +1648,8 @@ class GraffitiP2P(
 		} catch (t: Throwable) {
 			tempContentFile.delete()
 			throw t
+		} finally {
+			activeEncryptTimestamps.remove(encryptToken)
 		}
 	}
 
@@ -1450,13 +1666,17 @@ class GraffitiP2P(
 		recipientPeer: Peer,
 		timestamp: Long = nextMonotonicTimestamp(),
 		onPackCompiled: (() -> Unit)? = null,
-		onProgress: ((percent: Int, status: String) -> Unit)? = null
+		onProgress: ((percent: Int, status: String) -> Unit)? = null,
+		isCancelled: (() -> Boolean)? = null
 	): EncryptedMetaKey {
 		val tempPackFile = File(tmpDir, "pack_$tempId.pack")
 		try {
 			val dirPack = DirPack(stagingDir)
 			val sink = FileSink(tempPackFile, append = false)
 			BinaryPack.create(dirPack, sink)
+			if (isCancelled?.invoke() == true) {
+				throw java.util.concurrent.CancellationException("Pack compilation cancelled")
+			}
 			onPackCompiled?.invoke()
 
 			val wrappedContent = MutableMetaDataContent(FileContent(tempPackFile)).apply {
@@ -1468,7 +1688,8 @@ class GraffitiP2P(
 				authorIdentity,
 				recipientPeer,
 				timestamp = timestamp,
-				onProgress = onProgress
+				onProgress = onProgress,
+				isCancelled = isCancelled
 			)
 		} finally {
 			stagingDir.deleteRecursively()
@@ -1540,8 +1761,9 @@ class GraffitiP2P(
 		notifyMulticastStateChanged()
 		pendingReconnects.clear()
 		explicitlyDisconnected.clear()
-		activeStreamVerifiers.values.forEach { it.close() }
-		activeStreamVerifiers.clear()
+		activeDownloadFiles.values.forEach { it.verifier?.close() }
+		activeDownloadFiles.clear()
+		activePartKeys.clear()
 		log("Server stopped")
 	}
 
@@ -1620,28 +1842,34 @@ class GraffitiP2P(
 	@Synchronized
 	fun deleteMessage(key: EncryptedMetaKey): Boolean {
 		setContentIgnored(key, false)
-		queryOrderTimestamps.remove(key)
-		val hadMeta = metaCache.containsKey(key) || isMessageDeleted(key)
-		pendingContentRequests.remove(key)
-		decryptedMetaCache.remove(key)
-		val removedMeta = metaCache.remove(key) != null
-		metaTimeCache.remove(key)
-		smallContentCache.remove(key)
-		if (deletedCache.add(key)) {
-			appendDeletedIndex(key)
-		}
-		if (removedMeta && uncompactedDeletes.incrementAndGet() >= META_INDEX_COMPACT_THRESHOLD) {
-			saveMetaIndex()
-		}
-		val contentFile = File(contentDir, "$key")
-		val size = if (contentFile.exists()) contentFile.length() else 0L
-		if (size > 0L) {
-			if (contentFile.delete()) {
-				totalContentSize.addAndGet(-size)
-			} else {
-				log("Failed to delete content file for ${key.name}")
+		val hadMeta: Boolean
+		synchronized(messageCommitLock) {
+			queryOrderTimestamps.remove(key)
+			headerContentLengths.remove(key)
+			hadMeta = metaCache.containsKey(key) || isMessageDeleted(key)
+			pendingContentRequests.remove(key)
+			inFlightNodeRequests.remove(key)
+			decryptedMetaCache.remove(key)
+			val removedMeta = metaCache.remove(key) != null
+			metaTimeCache.remove(key)
+			smallContentCache.remove(key)
+			if (deletedCache.add(key)) {
+				appendDeletedIndex(key)
+			}
+			if (removedMeta && uncompactedDeletes.incrementAndGet() >= META_INDEX_COMPACT_THRESHOLD) {
+				saveMetaIndex()
+			}
+			val contentFile = File(contentDir, "$key")
+			val size = if (contentFile.exists()) contentFile.length() else 0L
+			if (size > 0L) {
+				if (contentFile.delete()) {
+					totalContentSize.addAndGet(-size)
+				} else {
+					log("Failed to delete content file for ${key.name}")
+				}
 			}
 		}
+		markKeyCompleteAcrossAllBatches(key)
 		return hadMeta
 	}
 
@@ -1666,9 +1894,18 @@ class GraffitiP2P(
 		timestamp: Long,
 		serializedBytes: ByteArray
 	) {
-		metaCache[key] = eMeta
-		metaTimeCache[key] = timestamp
-		appendMetaIndex(eMeta, timestamp, serializedBytes)
+		synchronized(messageCommitLock) {
+			if (isMessageDeleted(key)) return
+			val minSafeTs = maxServedServerTime.get()
+			val effectiveTs = if (timestamp > minSafeTs) timestamp else nextMonotonicTimestamp()
+			queryOrderTimestamps.remove(key)
+			pendingContentRequests.remove(key)
+			inFlightNodeRequests.remove(key)
+			metaCache[key] = eMeta
+			metaTimeCache[key] = effectiveTs
+			appendMetaIndex(eMeta, effectiveTs, serializedBytes)
+		}
+		markKeyCompleteAcrossAllBatches(key)
 	}
 
 	internal fun onImportedContentStored(key: EncryptedMetaKey, contentFile: File) {
@@ -1856,13 +2093,14 @@ class GraffitiP2P(
 	data class ReconnectTarget(
 		val addr: InetSocketAddress,
 		val firstFailedAtMs: Long,
-		var nextAttemptMs: Long,
-		var attemptCount: Int = 0,
+		@Volatile var nextAttemptMs: Long,
+		val attemptCount: AtomicInteger = AtomicInteger(0),
 		val isRelay: Boolean = false,
 		val autoSync: Boolean = true
 	)
 
 	private val pendingReconnects = ConcurrentHashMap<InetSocketAddress, ReconnectTarget>()
+	private val connectLocks = ConcurrentHashMap<InetSocketAddress, Any>()
 	private val explicitlyDisconnected = Collections.synchronizedSet(mutableSetOf<InetSocketAddress>())
 	@Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
 	private val reconnectSignal = java.lang.Object()
@@ -1882,13 +2120,13 @@ class GraffitiP2P(
 	}
 
 	// ── Connection lifecycle callbacks ────────────────────────────────────────
-	private val onNodeConnectedListeners = mutableListOf<(node: TCPNode, inbound: Boolean) -> Unit>()
-	private val onNodeDisconnectedListeners = mutableListOf<(node: TCPNode) -> Unit>()
-	private val onTransferStateChangedListeners = mutableListOf<(isTransferring: Boolean) -> Unit>()
-	private val onMulticastStateChangedListeners = mutableListOf<(needed: Boolean) -> Unit>()
-	private val onNodeIdentifiedListeners = mutableListOf<(node: TCPNode, peer: Peer) -> Unit>()
-	private val onPeerReceivedListeners = mutableListOf<(peer: Peer) -> Unit>()
-	private val onMessageReceivedListeners = mutableListOf<(key: EncryptedMetaKey) -> Unit>()
+	private val onNodeConnectedListeners = CopyOnWriteArrayList<(node: TCPNode, inbound: Boolean) -> Unit>()
+	private val onNodeDisconnectedListeners = CopyOnWriteArrayList<(node: TCPNode) -> Unit>()
+	private val onTransferStateChangedListeners = CopyOnWriteArrayList<(isTransferring: Boolean) -> Unit>()
+	private val onMulticastStateChangedListeners = CopyOnWriteArrayList<(needed: Boolean) -> Unit>()
+	private val onNodeIdentifiedListeners = CopyOnWriteArrayList<(node: TCPNode, peer: Peer) -> Unit>()
+	private val onPeerReceivedListeners = CopyOnWriteArrayList<(peer: Peer) -> Unit>()
+	private val onMessageReceivedListeners = CopyOnWriteArrayList<(key: EncryptedMetaKey) -> Unit>()
 
 	fun addOnNodeConnectedListener(listener: (node: TCPNode, inbound: Boolean) -> Unit) {
 		onNodeConnectedListeners.add(listener)
@@ -1992,6 +2230,7 @@ class GraffitiP2P(
 	}
 
 	private val pendingPeerContent = ConcurrentHashMap<PeerKey, ConcurrentHashMap<EncryptedMetaKey, TCPNode>>()
+	private val pendingPeerRequestTimes = ConcurrentHashMap<PeerKey, Long>()
 
 	@Volatile
 	private var whitelistEnabled: Boolean = false
@@ -2135,24 +2374,40 @@ class GraffitiP2P(
 	}
 
 	fun setPeerQueryTime(node: TCPNode, time: Long) {
+		if (time <= 0L) return
 		if (node !is BridgeTCPNode) {
-			nodeQueryTimeMap[node.remoteAddress] = time
+			nodeQueryTimeMap.compute(node.remoteAddress) { _, prev ->
+				if (prev == null || time > prev) time else prev
+			}
 		}
 		val peerKey = nodePeerMap[node]?.key
 		if (peerKey != null) {
-			peerQueryTimeMap[peerKey] = time
+			peerQueryTimeMap.compute(peerKey) { _, prev ->
+				if (prev == null || time > prev) time else prev
+			}
 		}
 	}
 
 	fun resetPeerQueryTimes() {
+		queryTimeResetEpoch.incrementAndGet()
 		peerQueryTimeMap.clear()
 		nodeQueryTimeMap.clear()
+		synchronized(batchLock) {
+			pendingBatches.clear()
+		}
 	}
 
 	private val pendingContentRequests = ConcurrentHashMap<EncryptedMetaKey, Long>()
 	private val inFlightNodeRequests = ConcurrentHashMap<EncryptedMetaKey, TCPNode>()
-	private val pendingBatchWatermark = ConcurrentHashMap<TCPNode, Long>()
-	private val batchPendingKeys = ConcurrentHashMap<TCPNode, MutableSet<EncryptedMetaKey>>()
+
+	private data class PendingBatch(
+		var watermark: Long,
+		val epoch: Long,
+		val keys: MutableSet<EncryptedMetaKey>
+	)
+
+	private val batchLock = Any()
+	private val pendingBatches = HashMap<TCPNode, PendingBatch>()
 
 	internal fun cleanupNodeState(node: TCPNode) {
 		val disconnectedPeerKey = nodePeerMap.remove(node)?.key
@@ -2167,16 +2422,32 @@ class GraffitiP2P(
 		}
 
 		requestTracker.cancelForNode(node)
-		pendingBatchWatermark.remove(node)
-		batchPendingKeys.remove(node)
-		inFlightNodeRequests.entries.removeIf { entry ->
-			if (entry.value == node) {
-				pendingContentRequests.remove(entry.key)
-				activeStreamVerifiers.remove(entry.key)?.close()
+		synchronized(batchLock) {
+			pendingBatches.remove(node)
+		}
+		activeDownloadFiles.entries.removeIf { (_, state) ->
+			if (state.node == node) {
+				state.verifier?.close()
+				if (state.isPartFile) {
+					activePartKeys.remove(state.key, node)
+				}
 				true
 			} else false
 		}
-		pendingPeerContent.values.forEach { map -> map.entries.removeIf { it.value == node } }
+		activePartKeys.entries.removeIf { it.value == node }
+		inFlightNodeRequests.entries.removeIf { entry ->
+			if (entry.value == node) {
+				pendingContentRequests.remove(entry.key)
+				true
+			} else false
+		}
+		pendingPeerContent.entries.removeIf { (peerKey, map) ->
+			map.entries.removeIf { it.value == node }
+			if (map.isEmpty()) {
+				pendingPeerRequestTimes.remove(peerKey)
+				true
+			} else false
+		}
 		val affectedAttempts = activeDownloadAttempts.values.filter { it.currentNode == node }
 		affectedAttempts.forEach { attempt ->
 			tryNextNodeForDownload(attempt.key)
@@ -2219,11 +2490,16 @@ class GraffitiP2P(
 
 			val authorPeer = getPeerByKey(eMeta.author)
 			if (authorPeer == null) {
-				missingPeerKeys.add(eMeta.author)
-				pendingPeerContent.computeIfAbsent(eMeta.author) { ConcurrentHashMap() }[key] = node
+				val existingMap = pendingPeerContent.computeIfAbsent(eMeta.author) { ConcurrentHashMap() }
+				val existingNode = existingMap[key]
+				if (existingNode == null || existingNode.isClosed()) {
+					missingPeerKeys.add(eMeta.author)
+					existingMap[key] = node
+					pendingPeerRequestTimes.putIfAbsent(eMeta.author, now)
+				}
 			} else {
 				val pendingSince = pendingContentRequests[key]
-				if (pendingSince == null || (now - pendingSince) > 15_000L) {
+				if (!hasActiveReceiveStream(key) && (pendingSince == null || (now - pendingSince) > 15_000L)) {
 					missingContentKeys.add(key)
 				}
 			}
@@ -2282,20 +2558,70 @@ class GraffitiP2P(
 					} else 0L
 
 					val partFile = File(tmpDir, "${eMeta.key}.part")
-					if (offset > 0L && partFile.exists()) {
-						log("Resuming transfer for ${eMeta.key.name} from offset $offset (current part size: ${partFile.length()} bytes)")
-						return TCPFileStream(partFile, append = true, deleteOnClose = false)
+					val claimedPart = activePartKeys.putIfAbsent(eMeta.key, node) == null
+					if (claimedPart) {
+						if (offset > 0L && partFile.exists()) {
+							activeDownloadFiles[partFile] = ActiveStreamState(
+								key = eMeta.key,
+								node = node,
+								verifier = null,
+								tempFile = partFile,
+								isResumed = true,
+								isPartFile = true
+							)
+							log("Resuming transfer for ${eMeta.key.name} from offset $offset (current part size: ${partFile.length()} bytes)")
+							return TCPFileStream(partFile, append = true, deleteOnClose = false)
+						} else {
+							val verifier = StreamingHashVerifier(eMeta.contentKey.arr)
+							activeDownloadFiles[partFile] = ActiveStreamState(
+								key = eMeta.key,
+								node = node,
+								verifier = verifier,
+								tempFile = partFile,
+								isResumed = false,
+								isPartFile = true
+							)
+							return TCPFileStream(
+								partFile,
+								append = false,
+								deleteOnClose = false,
+								onChunk = { chunk: ByteArray -> verifier.update(chunk) }
+							)
+						}
 					} else {
-						activeStreamVerifiers.remove(eMeta.key)?.close()
-						val verifier = StreamingHashVerifier(eMeta.contentKey.arr)
-						activeStreamVerifiers[eMeta.key] = verifier
-
-						return TCPFileStream(
-							partFile,
-							append = false,
-							deleteOnClose = false,
-							onChunk = { chunk: ByteArray -> verifier.update(chunk) }
-						)
+						val isolatedFile = try {
+							File.createTempFile("dl_${eMeta.key.name}_", ".tmp", tmpDir)
+						} catch (_: Exception) {
+							File(tmpDir, "dl_${System.currentTimeMillis()}_${SecureRandom().nextLong()}.tmp")
+						}
+						if (offset > 0L) {
+							activeDownloadFiles[isolatedFile] = ActiveStreamState(
+								key = eMeta.key,
+								node = node,
+								verifier = null,
+								tempFile = isolatedFile,
+								isResumed = true,
+								isPartFile = false,
+								ignoreDuplicate = true
+							)
+							return TCPFileStream(isolatedFile, append = false, deleteOnClose = true)
+						} else {
+							val verifier = StreamingHashVerifier(eMeta.contentKey.arr)
+							activeDownloadFiles[isolatedFile] = ActiveStreamState(
+								key = eMeta.key,
+								node = node,
+								verifier = verifier,
+								tempFile = isolatedFile,
+								isResumed = false,
+								isPartFile = false
+							)
+							return TCPFileStream(
+								isolatedFile,
+								append = false,
+								deleteOnClose = false,
+								onChunk = { chunk: ByteArray -> verifier.update(chunk) }
+							)
+						}
 					}
 				}
 			}
@@ -2541,10 +2867,31 @@ class GraffitiP2P(
 		return waitMs
 	}
 
+	private fun expireStalePendingPeerRequests(now: Long = System.currentTimeMillis()) {
+		val expiredPeers = mutableListOf<PeerKey>()
+		pendingPeerRequestTimes.forEach { (peerKey, requestedAt) ->
+			if (now - requestedAt >= STALE_PEER_REQUEST_MS) {
+				expiredPeers.add(peerKey)
+			}
+		}
+		for (peerKey in expiredPeers) {
+			pendingPeerRequestTimes.remove(peerKey)
+			val pendingMap = pendingPeerContent.remove(peerKey) ?: continue
+			pendingMap.forEach { (metaKey, node) ->
+				markBatchKeyComplete(node, metaKey)
+				queryOrderTimestamps.remove(metaKey)
+			}
+			debug("Expired unresolved peer request for ${peerKey.name} (${pendingMap.size} pending key(s))")
+		}
+	}
+
 	private fun isOutboundSyncIdle(now: Long): Boolean {
+		expireStalePendingPeerRequests(now)
 		if (isAnyTransferActive()) return false
+		if (activeEncryptTimestamps.isNotEmpty()) return false
 		if (inFlightNodeRequests.isNotEmpty()) return false
-		if (batchPendingKeys.isNotEmpty()) return false
+		val hasPendingBatches = synchronized(batchLock) { pendingBatches.isNotEmpty() }
+		if (hasPendingBatches) return false
 		if (pendingPeerContent.isNotEmpty()) return false
 		if (nodeHandshakeMap.isNotEmpty()) return false
 		if (activeWatermarkSupplier?.invoke() != null) return false
@@ -2575,7 +2922,7 @@ class GraffitiP2P(
 				addr = addr,
 				firstFailedAtMs = now,
 				nextAttemptMs = now + BACKGROUND_SYNC_INTERVAL_MS,
-				attemptCount = 0,
+				attemptCount = AtomicInteger(0),
 				isRelay = wasRelay,
 				autoSync = autoSync
 			)
@@ -2594,11 +2941,11 @@ class GraffitiP2P(
 						addr = addr,
 						firstFailedAtMs = now,
 						nextAttemptMs = now,
-						attemptCount = 0,
+						attemptCount = AtomicInteger(0),
 						autoSync = autoSync
 					)).apply {
 						nextAttemptMs = now
-						attemptCount = 0
+						attemptCount.set(0)
 					}
 				}
 			}
@@ -2628,18 +2975,18 @@ class GraffitiP2P(
 		for (target in toAttempt) {
 			val existing = connectionMap[target.addr]
 			if (existing != null && !existing.isClosed()) {
-				pendingReconnects.remove(target.addr)
+				pendingReconnects.computeIfPresent(target.addr) { _, cur -> if (cur === target) null else cur }
 				continue
 			}
-			target.attemptCount++
+			val attempt = target.attemptCount.incrementAndGet()
 			val useBackgroundBackoff = backgroundMode && !isPinnedPortalAddress(target.addr)
 			val backoffMs = if (useBackgroundBackoff) {
-				when (target.attemptCount) {
+				when (attempt) {
 					1 -> 10_000L
 					else -> BACKGROUND_SYNC_INTERVAL_MS
 				}
 			} else {
-				when (target.attemptCount) {
+				when (attempt) {
 					1 -> 5_000L
 					2 -> 10_000L
 					3 -> 20_000L
@@ -2650,9 +2997,9 @@ class GraffitiP2P(
 			target.nextAttemptMs = now + backoffMs
 			async {
 				try {
-					debug("Attempting auto-reconnect to ${target.addr} (attempt ${target.attemptCount}, background=$useBackgroundBackoff)...")
+					debug("Attempting auto-reconnect to ${target.addr} (attempt $attempt, background=$useBackgroundBackoff)...")
 					getTCPNode(target.addr, target.autoSync)
-					pendingReconnects.remove(target.addr)
+					pendingReconnects.computeIfPresent(target.addr) { _, cur -> if (cur === target) null else cur }
 					log("Auto-reconnect succeeded for ${target.addr}")
 				} catch (e: Exception) {
 					debug("Auto-reconnect failed for ${target.addr}: ${e.message}")
@@ -2664,6 +3011,7 @@ class GraffitiP2P(
 
 	private fun pingAndCleanup() {
 		val now = System.currentTimeMillis()
+		expireStalePendingPeerRequests(now)
 		val pingHeader = StringWritable(PingMessage.type).serialize()
 		val outboundNodes = synchronized(connectionMap) { connectionMap.values.toList() }
 		outboundNodes.forEach { node ->
@@ -2726,12 +3074,17 @@ class GraffitiP2P(
 		if (count > 0) {
 			log("Cleaned up $count stale temp file(s) ($bytesFreed bytes) from $tmpDir")
 		}
-		activeStreamVerifiers.entries.removeIf { (k, v) ->
-			if (!inFlightNodeRequests.containsKey(k)) {
-				v.close()
+		activeDownloadFiles.entries.removeIf { (_, state) ->
+			if (state.node.isClosed()) {
+				state.verifier?.close()
+				if (state.isPartFile) {
+					activePartKeys.remove(state.key, state.node)
+				}
 				true
 			} else false
 		}
+		activePartKeys.entries.removeIf { it.value.isClosed() }
+		contentHolders.entries.removeIf { it.value.isEmpty() }
 		return count
 	}
 }
