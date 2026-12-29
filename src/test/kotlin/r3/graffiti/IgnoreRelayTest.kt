@@ -101,11 +101,14 @@ class IgnoreRelayTest {
 		// Create message 3 for clientAlice (will ignore specific content key)
 		val msg3Key = serverP2P.pkeEncrypt(TestStringContent("Large content"), alice, clientAlice.asPeer())
 
-		// Mark privateFriend identity and msg3 content as ignored
+		// Mark privateFriend identity and msg3 content as ignored (do not relay)
 		serverP2P.setIdentityIgnored(privateFriend.key, true)
 		serverP2P.setContentIgnored(msg3Key, true)
+		// Ignoring the author alone must NOT block relaying messages sent to a non-ignored recipient
+		serverP2P.setIdentityIgnored(alice.key, true)
 
 		assertTrue(serverP2P.isIdentityIgnored(privateFriend.key))
+		assertTrue(serverP2P.isIdentityIgnored(alice.key))
 		assertTrue(serverP2P.isContentIgnored(msg3Key))
 
 		val port = ServerSocket(0).use { it.localPort }
@@ -117,8 +120,8 @@ class IgnoreRelayTest {
 		while (System.currentTimeMillis() < deadline1 && !relayP2P.hasContent(msg2Key)) {
 			Thread.sleep(50)
 		}
-		assertTrue(relayP2P.hasContent(msg2Key), "Relay should have received shared unignored message 2")
-		assertFalse(relayP2P.hasContent(msg1Key), "Relay must NOT have received message 1 with ignored identity")
+		assertTrue(relayP2P.hasContent(msg2Key), "Relay should receive message 2 when only its author is ignored")
+		assertFalse(relayP2P.hasContent(msg1Key), "Relay must NOT have received message 1 with ignored recipient")
 		assertFalse(relayP2P.hasContent(msg3Key), "Relay must NOT have received message 3 with ignored content key")
 
 		// 2. Regular client (asking for clientAlice) connects directly

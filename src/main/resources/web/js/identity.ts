@@ -30,12 +30,12 @@ export async function refreshIdentities(): Promise<void> {
             alert(`Persistence update failed: ${(err as Error).message}`);
          }
       },
-      onToggleIgnore: async (item: IdentityEntry) => {
+      onToggleIgnore: async (item: TableItem) => {
          try {
             await graffiti.setIdentityIgnored(item.key, !item.ignored);
             await refreshIdentities();
          } catch (err) {
-            alert(`Ignore update failed: ${(err as Error).message}`);
+            alert(`Relay setting update failed: ${(err as Error).message}`);
          }
       },
       onExport: (item: IdentityEntry) => {
@@ -62,6 +62,14 @@ export async function refreshPeers(): Promise<void> {
    if (!peersTable) return;
    const {peers} = await graffiti.listPeers();
    buildTable(peersTable, peers, {
+      onToggleIgnore: async (item: TableItem) => {
+         try {
+            await graffiti.setIdentityIgnored(item.key, !item.ignored);
+            await refreshPeers();
+         } catch (err) {
+            alert(`Relay setting update failed: ${(err as Error).message}`);
+         }
+      },
       onRemove: async (item: PeerEntry) => {
          if (!confirm(`Remove peer "${item.name}"?`)) return;
          try {
@@ -232,11 +240,11 @@ export async function applyContactsState(identities: IdentityEntry[], peers: Pee
                   alert(`Persistence update failed: ${(err as Error).message}`);
                }
             },
-            onToggleIgnore: async (item: IdentityEntry) => {
+            onToggleIgnore: async (item: TableItem) => {
                try {
                   await graffiti.setIdentityIgnored(item.key, !item.ignored);
                } catch (err) {
-                  alert(`Ignore update failed: ${(err as Error).message}`);
+                  alert(`Relay setting update failed: ${(err as Error).message}`);
                }
             },
             onExport: (item: IdentityEntry) => {
@@ -262,6 +270,13 @@ export async function applyContactsState(identities: IdentityEntry[], peers: Pee
    }
    if (peersTable) {
       buildTable(peersTable, peers, {
+         onToggleIgnore: async (item: TableItem) => {
+            try {
+               await graffiti.setIdentityIgnored(item.key, !item.ignored);
+            } catch (err) {
+               alert(`Relay setting update failed: ${(err as Error).message}`);
+            }
+         },
          onRemove: async (item: PeerEntry) => {
             if (!confirm(`Remove peer "${item.name}"?`)) return;
             try {

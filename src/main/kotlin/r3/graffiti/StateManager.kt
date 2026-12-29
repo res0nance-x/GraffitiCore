@@ -2,6 +2,7 @@ package r3.graffiti
 
 import r3.org.json.JSONArray
 import r3.org.json.JSONObject
+import r3.pke.IdentityKey
 import r3.pke.name
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -136,6 +137,7 @@ class StateManager(
 				JSONObject()
 					.put("name", peer.key.name)
 					.put("key", peer.key.toString())
+					.put("ignored", p2p.isIdentityIgnored(IdentityKey(peer.key.arr)))
 			)
 		}
 		root.put("peers", peerArr)

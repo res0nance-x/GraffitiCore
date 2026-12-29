@@ -1328,7 +1328,9 @@ class GraffitiP2P(
 	}
 
 	fun removeIdentity(key: IdentityKey): Boolean {
-		setIdentityIgnored(key, false)
+		if (peerCache.values.none { it.key.arr.contentEquals(key.arr) }) {
+			setIdentityIgnored(key, false)
+		}
 		identityCache.remove(key)
 		val removedEphemeral = ephemeralIdentities.removeIf { it.key == key }
 		val targetFile = File(identityDir, "$key")
@@ -1348,6 +1350,9 @@ class GraffitiP2P(
 	fun listPeers(): List<Peer> = peerCache.values.toList()
 
 	fun removePeer(key: PeerKey): Boolean {
+		if (getIdentityByKey(IdentityKey(key.arr)) == null) {
+			setIdentityIgnored(IdentityKey(key.arr), false)
+		}
 		peerCache.remove(key)
 		val file = findPeerFile(key)
 		return if (file != null) {
@@ -1676,16 +1681,12 @@ class GraffitiP2P(
 
 	fun isIgnoredForRelay(eMeta: EncryptedContentMetaData): Boolean {
 		if (isContentIgnored(eMeta.key)) return true
-		if (isIdentityIgnored(eMeta.recipient)) return true
-		if (isIdentityIgnored(IdentityKey(eMeta.author.arr))) return true
-		return false
+		return isIdentityIgnored(eMeta.recipient)
 	}
 
 	fun isIgnoredForRelay(header: EncryptedContentHeader): Boolean {
 		if (isContentIgnored(header.key)) return true
-		if (isIdentityIgnored(header.recipient)) return true
-		if (isIdentityIgnored(IdentityKey(header.author.arr))) return true
-		return false
+		return isIdentityIgnored(header.recipient)
 	}
 
 	fun isIdentityIgnored(key: IdentityKey): Boolean = ignoredIdentitiesCache.contains(key)
@@ -1751,7 +1752,7 @@ class GraffitiP2P(
 
 	private fun pushMessagesForIdentity(key: IdentityKey) {
 		metaCache.values.filter {
-			(it.recipient == key || it.author.arr.contentEquals(key.arr)) && !isIgnoredForRelay(it)
+			it.recipient == key && !isIgnoredForRelay(it)
 		}.forEach { eMeta ->
 			pushNewMessage(eMeta.key)
 		}

@@ -28,6 +28,7 @@ export interface IdentityEntry {
 export interface PeerEntry {
    name: string;
    key: string;
+   ignored?: boolean;
 }
 
 export interface MessageEntry {

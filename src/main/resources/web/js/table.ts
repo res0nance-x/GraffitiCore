@@ -6,7 +6,7 @@ export interface TableOptions {
    onRemove?: (item: TableItem) => void | Promise<void>;
    onExport?: (item: TableItem) => void | Promise<void>;
    onTogglePersist?: (item: IdentityEntry) => void | Promise<void>;
-   onToggleIgnore?: (item: IdentityEntry) => void | Promise<void>;
+   onToggleIgnore?: (item: TableItem) => void | Promise<void>;
    onAddToPeers?: (item: IdentityEntry) => void | Promise<void>;
    nodeKey?: string;
 }
@@ -66,15 +66,6 @@ export function buildTable(
             badge.className = isPersistent ? 'badge-relay' : 'badge-session';
             badge.textContent = isPersistent ? 'Saved' : 'Session';
             figcaption.appendChild(badge);
-            if ((item as IdentityEntry).ignored) {
-               const ignoredBadge = document.createElement('span');
-               ignoredBadge.className = 'badge-session';
-               ignoredBadge.style.background = '#444';
-               ignoredBadge.style.color = '#bbb';
-               ignoredBadge.style.marginLeft = '4px';
-               ignoredBadge.textContent = 'Ignored';
-               figcaption.appendChild(ignoredBadge);
-            }
          }
       }
 
@@ -97,15 +88,6 @@ export function buildTable(
             badge.className = isPersistent ? 'badge-relay' : 'badge-session';
             badge.textContent = isPersistent ? 'Saved' : 'Session';
             storageCell.appendChild(badge);
-            if ((item as IdentityEntry).ignored) {
-               const ignoredBadge = document.createElement('span');
-               ignoredBadge.className = 'badge-session';
-               ignoredBadge.style.background = '#444';
-               ignoredBadge.style.color = '#bbb';
-               ignoredBadge.style.marginLeft = '4px';
-               ignoredBadge.textContent = 'Ignored';
-               storageCell.appendChild(ignoredBadge);
-            }
          } else {
             storageCell.textContent = '—';
          }
@@ -130,14 +112,20 @@ export function buildTable(
          actionsCell.append(persistBtn);
       }
 
-      if (onToggleIgnore && 'persistent' in item) {
-         const ignoreBtn = document.createElement('button');
-         const isIgnored = Boolean((item as IdentityEntry).ignored);
-         ignoreBtn.textContent = isIgnored ? 'Watch' : 'Ignore';
-         ignoreBtn.title = isIgnored ? 'Watch identity (resume uploading to relays)' : 'Ignore identity (do not upload to relays)';
-         ignoreBtn.style.marginRight = '8px';
-         ignoreBtn.addEventListener('click', () => onToggleIgnore(item as IdentityEntry));
-         actionsCell.append(ignoreBtn);
+      if (onToggleIgnore) {
+         const relayLabel = document.createElement('label');
+         relayLabel.style.display = 'inline-flex';
+         relayLabel.style.alignItems = 'center';
+         relayLabel.style.gap = '4px';
+         relayLabel.style.marginRight = '8px';
+         relayLabel.style.cursor = 'pointer';
+         relayLabel.title = 'Allow messages sent to this recipient to upload to relays';
+         const relayCheckbox = document.createElement('input');
+         relayCheckbox.type = 'checkbox';
+         relayCheckbox.checked = !item.ignored;
+         relayCheckbox.addEventListener('change', () => onToggleIgnore(item));
+         relayLabel.append(relayCheckbox, document.createTextNode('Relay'));
+         actionsCell.append(relayLabel);
       }
 
       if (onRemove && item.key !== nodeKey) {

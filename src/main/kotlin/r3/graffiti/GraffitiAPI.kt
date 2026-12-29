@@ -717,6 +717,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		val ignored = if (header.has("ignored")) header.getBoolean("ignored") else !p2p.isIdentityIgnored(key)
 		p2p.setIdentityIgnored(key, ignored)
 		stateManager.onIdentitiesChanged()
+		stateManager.onPeersChanged()
 		return ok { put("ignored", ignored) }
 	}
 
@@ -755,6 +756,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 					JSONObject()
 						.put("name", peer.key.name)
 						.put("key", keyStr)
+						.put("ignored", p2p.isIdentityIgnored(IdentityKey(peer.key.arr)))
 				)
 			}
 		return ok { put("peers", arr) }
