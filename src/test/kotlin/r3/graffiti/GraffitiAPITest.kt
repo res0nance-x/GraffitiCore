@@ -676,5 +676,71 @@ class GraffitiAPITest {
 			hostP2P.shutdown()
 		}
 	}
+
+	@Test
+	fun testOpenPortalApiPinsAndUnpinsNode(@TempDir tempDir: File) {
+		val hostDir = File(tempDir, "host").also { it.mkdirs() }
+		val clientDir = File(tempDir, "client").also { it.mkdirs() }
+		File(hostDir, "portal").mkdirs()
+		File(hostDir, "portal/hello.txt").writeText("hello portal")
+
+		val hostP2P = GraffitiP2P(hostDir)
+		val clientP2P = GraffitiP2P(clientDir)
+
+		try {
+			hostP2P.startTCPServer(0)
+			val port = hostP2P.serverPort!!
+			val addr = java.net.InetSocketAddress("127.0.0.1", port)
+			val clientNode = clientP2P.getTCPNode(addr)
+
+			val api = GraffitiAPI(clientP2P) {}
+			val capturedPacks = mutableListOf<r3.pack.Pack>()
+			val requestHeader = JSONObject()
+				.put("method", "POST")
+				.put("path", "/api/portal/open")
+				.put("param", JSONObject().put("host", "127.0.0.1").put("port", port))
+
+			// 1. No listener registered -> pin must be released immediately
+			api.handle(requestHeader, null)
+			assertFalse(clientP2P.isPinnedPortalNode(clientNode))
+
+			// 2. Listener throws -> pin must be released immediately
+			api.addOnOpenPackInstanceListener { _, _ -> throw RuntimeException("boom") }
+			api.handle(requestHeader, null)
+			assertFalse(clientP2P.isPinnedPortalNode(clientNode))
+
+			// 3. Valid listener -> overlapping sessions keep node pinned until all close
+			val api2 = GraffitiAPI(clientP2P) {}
+			api2.addOnOpenPackInstanceListener { pack, _ ->
+				capturedPacks.add(pack)
+				Pair("sess-${capturedPacks.size}", 1234)
+			}
+			api2.handle(requestHeader, null)
+			assertTrue(clientP2P.isPinnedPortalNode(clientNode))
+			assertEquals(1, capturedPacks.size)
+
+			api2.handle(requestHeader, null)
+			assertEquals(2, capturedPacks.size)
+			assertTrue(clientP2P.isPinnedPortalNode(clientNode))
+
+			// Closing first session (e.g. PackHolder replacement) must keep second session pinned
+			(capturedPacks[0] as AutoCloseable).close()
+			assertTrue(clientP2P.isPinnedPortalNode(clientNode))
+
+			// 4. Reconnect resolution: old node closes while pinned, new node connects, pack still reads
+			clientNode.close()
+			val reconnectedNode = clientP2P.getTCPNode(addr)
+			assertTrue(clientP2P.isPinnedPortalNode(reconnectedNode))
+			val items = capturedPacks[1].toList().associateBy { it.path }
+			assertEquals("hello portal", items["hello.txt"]?.readString())
+
+			// Closing last session unpins both old and reconnected node
+			(capturedPacks[1] as AutoCloseable).close()
+			assertFalse(clientP2P.isPinnedPortalNode(reconnectedNode))
+		} finally {
+			clientP2P.shutdown()
+			hostP2P.shutdown()
+		}
+	}
 }
 

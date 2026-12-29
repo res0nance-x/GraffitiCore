@@ -296,6 +296,21 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		onClosePackListeners.add(listener)
 	}
 
+	private class PinnedPortalPack(
+		private val delegate: Pack,
+		private val pin: AutoCloseable
+	) : Pack, AutoCloseable {
+		private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+		override fun iterator(): Iterator<Content> = delegate.iterator()
+
+		override fun close() {
+			if (closed.compareAndSet(false, true)) {
+				pin.close()
+			}
+		}
+	}
+
 	private fun openPortalApi(header: JSONObject, content: Content?): Content {
 		val bodyParams = content?.let {
 			try {
@@ -313,6 +328,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		val port = params?.optInt("port", 0)?.takeIf { it != 0 } ?: header.optInt("port", 0)
 		val peerKeyStr = (params?.optString("peerKey") ?: header.optString("peerKey", "")).trim()
 
+		var portalPin: AutoCloseable? = null
 		val (portalPack: Pack, title: String) = if (isSelf || (host.isEmpty() && port == 0 && peerKeyStr.isEmpty())) {
 			Pair(p2p.createPortalPack(null), "${p2p.serverIdentity.key.name} Portal")
 		} else {
@@ -322,10 +338,13 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 				else -> null
 			} ?: return err("Connected node not found for portal request")
 			val alias = p2p.getNodeAlias(node)
-			Pair(p2p.createPortalPack(node), "$alias Portal")
+			val pin = p2p.pinPortalNode(node)
+			portalPin = pin
+			Pair(PinnedPortalPack(p2p.createPortalPack(node), pin), "$alias Portal")
 		}
 
 		if (onOpenPackInstanceListeners.isEmpty()) {
+			portalPin?.close()
 			return err("Portal viewer handler not registered", Status.INTERNAL_ERROR)
 		}
 		var lastException: Exception? = null
@@ -342,6 +361,7 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 				log(e)
 			}
 		}
+		portalPin?.close()
 		return err(lastException?.message ?: "Failed to open portal")
 	}
 

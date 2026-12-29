@@ -1024,15 +1024,16 @@ class GraffitiP2P(
 
 			if (!explicitlyDisconnected.remove(addr) && outboundTargets.containsKey(addr)) {
 				val now = System.currentTimeMillis()
-				val delayMs = if (backgroundMode) BACKGROUND_SYNC_INTERVAL_MS else 2000L
+				val useBackgroundBackoff = backgroundMode && !isPinnedPortalAddress(addr)
+				val delayMs = if (useBackgroundBackoff) BACKGROUND_SYNC_INTERVAL_MS else 2000L
 				pendingReconnects.compute(addr) { _, existing ->
-					if (existing != null && backgroundMode) {
+					if (existing != null && useBackgroundBackoff) {
 						existing.apply {
 							nextAttemptMs = now + BACKGROUND_SYNC_INTERVAL_MS
 							attemptCount = 0
 						}
 					} else {
-						if (!backgroundMode) {
+						if (!useBackgroundBackoff) {
 							log("Scheduling auto-reconnect for $addr (first attempt in ${delayMs / 1000}s)")
 						}
 						ReconnectTarget(
@@ -1542,6 +1543,7 @@ class GraffitiP2P(
 	fun shutdown() {
 		outboundTargets.clear()
 		pendingReconnects.clear()
+		pinnedPortalSessions.clear()
 		bridgeManager.closeAllVirtualNodes()
 		val outboundNodes = synchronized(connectionMap) {
 			val list = connectionMap.values.toList()
@@ -1759,6 +1761,75 @@ class GraffitiP2P(
 	private val connectionMap = Collections.synchronizedMap(mutableMapOf<InetSocketAddress, TCPNode>())
 	private val outboundTargets = ConcurrentHashMap<InetSocketAddress, Boolean>()
 	private val nodesWithoutAutoSync = Collections.synchronizedSet(mutableSetOf<TCPNode>())
+
+	private data class PinnedPortalTarget(
+		val node: TCPNode,
+		val addr: InetSocketAddress?,
+		val peerKey: PeerKey?,
+		val carrierNode: TCPNode?,
+		val carrierAddr: InetSocketAddress?,
+		val carrierPeerKey: PeerKey?
+	)
+
+	private val pinnedPortalSessions = ConcurrentHashMap<Long, PinnedPortalTarget>()
+	private val pinnedPortalSessionCounter = AtomicLong(1L)
+
+	private fun findOutboundAddressForNode(node: TCPNode): InetSocketAddress? {
+		synchronized(connectionMap) {
+			return connectionMap.entries.firstOrNull { it.value === node }?.key
+		}
+	}
+
+	/**
+	 * Keeps [node] (and its underlying carrier node if bridged) connected and pinged
+	 * even while [backgroundMode] is enabled, until the returned [AutoCloseable] is closed.
+	 */
+	fun pinPortalNode(node: TCPNode): AutoCloseable {
+		val addr = findOutboundAddressForNode(node) ?: node.remoteAddress.takeIf { node !is BridgeTCPNode }
+		val peerKey = nodePeerMap[node]?.key
+		val carrierNode = if (node is BridgeTCPNode) node.carrierNode else null
+		val carrierAddr = carrierNode?.let { findOutboundAddressForNode(it) ?: it.remoteAddress }
+		val carrierPeerKey = carrierNode?.let { nodePeerMap[it]?.key }
+		val sessionId = pinnedPortalSessionCounter.getAndIncrement()
+		pinnedPortalSessions[sessionId] = PinnedPortalTarget(
+			node = node,
+			addr = addr,
+			peerKey = peerKey,
+			carrierNode = carrierNode,
+			carrierAddr = carrierAddr,
+			carrierPeerKey = carrierPeerKey
+		)
+		debug("Pinned portal connection for ${addr ?: peerKey ?: node.remoteAddress} (session=$sessionId)")
+		wakePingManager()
+		wakeReconnectManager()
+		val closed = AtomicBoolean(false)
+		return AutoCloseable {
+			if (closed.compareAndSet(false, true)) {
+				pinnedPortalSessions.remove(sessionId)
+				debug("Unpinned portal connection (session=$sessionId)")
+				wakeReconnectManager()
+			}
+		}
+	}
+
+	internal fun isPinnedPortalNode(node: TCPNode): Boolean {
+		if (pinnedPortalSessions.isEmpty()) return false
+		val nodeAddr = findOutboundAddressForNode(node) ?: node.remoteAddress.takeIf { node !is BridgeTCPNode }
+		val nodePeerKey = nodePeerMap[node]?.key
+		return pinnedPortalSessions.values.any { target ->
+			target.node === node ||
+				target.carrierNode === node ||
+				(nodeAddr != null && (target.addr == nodeAddr || target.carrierAddr == nodeAddr)) ||
+				(nodePeerKey != null && (target.peerKey == nodePeerKey || target.carrierPeerKey == nodePeerKey))
+		}
+	}
+
+	private fun isPinnedPortalAddress(addr: InetSocketAddress): Boolean {
+		if (pinnedPortalSessions.isEmpty()) return false
+		return pinnedPortalSessions.values.any { target ->
+			target.addr == addr || target.carrierAddr == addr
+		}
+	}
 
 	@Volatile
 	private var backgroundMode: Boolean = false
@@ -2410,8 +2481,8 @@ class GraffitiP2P(
 		thread(isDaemon = true, name = "GraffitiPing") {
 			while (!Thread.interrupted()) {
 				try {
-					val hasActiveOutbound = !backgroundMode && synchronized(connectionMap) {
-						connectionMap.values.any { !it.isClosed() }
+					val hasActiveOutbound = synchronized(connectionMap) {
+						connectionMap.values.any { !it.isClosed() && (!backgroundMode || isPinnedPortalNode(it)) }
 					}
 					val sleepMs = if (hasActiveOutbound) PING_INTERVAL_MS else 30 * 60 * 1000L
 					synchronized(pingSignal) {
@@ -2452,10 +2523,10 @@ class GraffitiP2P(
 		val now = System.currentTimeMillis()
 		var waitMs = Long.MAX_VALUE
 		if (backgroundMode && serverPort == null && !relayEnabled && !bridgeEnabled) {
-			val hasOpenOutbound = synchronized(connectionMap) {
-				connectionMap.values.any { !it.isClosed() }
+			val hasUnpinnedOpenOutbound = synchronized(connectionMap) {
+				connectionMap.values.any { !it.isClosed() && !isPinnedPortalNode(it) }
 			}
-			if (hasOpenOutbound) {
+			if (hasUnpinnedOpenOutbound) {
 				waitMs = BACKGROUND_QUIET_MS
 			}
 		}
@@ -2478,7 +2549,7 @@ class GraffitiP2P(
 		if (activeWatermarkSupplier?.invoke() != null) return false
 
 		val openOutbound = synchronized(connectionMap) {
-			connectionMap.values.filter { !it.isClosed() }
+			connectionMap.values.filter { !it.isClosed() && !isPinnedPortalNode(it) }
 		}
 		if (openOutbound.isEmpty()) return false
 		return openOutbound.all { node ->
@@ -2494,7 +2565,7 @@ class GraffitiP2P(
 		if (!isOutboundSyncIdle(now)) return
 
 		val toClose = synchronized(connectionMap) {
-			connectionMap.entries.filter { !it.value.isClosed() }.map { it.key to it.value }
+			connectionMap.entries.filter { !it.value.isClosed() && !isPinnedPortalNode(it.value) }.map { it.key to it.value }
 		}
 		for ((addr, node) in toClose) {
 			val wasRelay = nodeRelayMap[node] == true
@@ -2560,7 +2631,8 @@ class GraffitiP2P(
 				continue
 			}
 			target.attemptCount++
-			val backoffMs = if (backgroundMode) {
+			val useBackgroundBackoff = backgroundMode && !isPinnedPortalAddress(target.addr)
+			val backoffMs = if (useBackgroundBackoff) {
 				when (target.attemptCount) {
 					1 -> 10_000L
 					else -> BACKGROUND_SYNC_INTERVAL_MS
@@ -2577,7 +2649,7 @@ class GraffitiP2P(
 			target.nextAttemptMs = now + backoffMs
 			async {
 				try {
-					debug("Attempting auto-reconnect to ${target.addr} (attempt ${target.attemptCount}, background=$backgroundMode)...")
+					debug("Attempting auto-reconnect to ${target.addr} (attempt ${target.attemptCount}, background=$useBackgroundBackoff)...")
 					getTCPNode(target.addr, target.autoSync)
 					pendingReconnects.remove(target.addr)
 					log("Auto-reconnect succeeded for ${target.addr}")
@@ -2591,26 +2663,24 @@ class GraffitiP2P(
 
 	private fun pingAndCleanup() {
 		val now = System.currentTimeMillis()
-		if (!backgroundMode) {
-			val pingHeader = StringWritable(PingMessage.type).serialize()
-			val outboundNodes = synchronized(connectionMap) { connectionMap.values.toList() }
-			outboundNodes.forEach { node ->
-				if (!node.isClosed() && nodePeerMap.containsKey(node)) {
-					if (now - node.lastActivityMs > PING_TIMEOUT_MS) {
-						if (node.isTransferring()) {
-							debug("Outbound node ${node.remoteAddress} silent on read for ${(now - node.lastActivityMs) / 1000}s but actively transferring — sending ping probe")
-							try {
-								node.sendPriority(pingHeader)
-							} catch (_: Exception) {}
-						} else {
-							logNodeError(node, "Outbound connection silent for ${(now - node.lastActivityMs) / 1000}s, closing")
-							node.close()
-						}
-					} else {
+		val pingHeader = StringWritable(PingMessage.type).serialize()
+		val outboundNodes = synchronized(connectionMap) { connectionMap.values.toList() }
+		outboundNodes.forEach { node ->
+			if (!node.isClosed() && nodePeerMap.containsKey(node) && (!backgroundMode || isPinnedPortalNode(node))) {
+				if (now - node.lastActivityMs > PING_TIMEOUT_MS) {
+					if (node.isTransferring()) {
+						debug("Outbound node ${node.remoteAddress} silent on read for ${(now - node.lastActivityMs) / 1000}s but actively transferring — sending ping probe")
 						try {
 							node.sendPriority(pingHeader)
-						} catch (_: Exception) {
-						}
+						} catch (_: Exception) {}
+					} else {
+						logNodeError(node, "Outbound connection silent for ${(now - node.lastActivityMs) / 1000}s, closing")
+						node.close()
+					}
+				} else {
+					try {
+						node.sendPriority(pingHeader)
+					} catch (_: Exception) {
 					}
 				}
 			}

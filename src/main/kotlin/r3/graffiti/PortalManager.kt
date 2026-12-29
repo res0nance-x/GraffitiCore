@@ -15,6 +15,7 @@ import r3.net.tcp.TCPNode
 import r3.net.tcp.TCPPack
 import r3.net.tcp.TCPPackClient
 import r3.pack.BinaryPack
+import r3.pke.PeerKey
 import r3.pke.name
 import r3.source.FileSource
 import r3.source.ListWritable
@@ -287,6 +288,35 @@ class PortalManager(
 		return null
 	}
 
+	private fun resolvePortalNode(
+		initialNode: TCPNode,
+		initialHost: String,
+		initialPort: Int,
+		initialPeerKey: PeerKey?
+	): TCPNode? {
+		if (!initialNode.isClosed()) return initialNode
+		fun findLive(): TCPNode? {
+			p2p.findConnectedNode(initialHost, initialPort)?.let { return it }
+			if (initialPeerKey != null) {
+				p2p.getNodeForPeer(initialPeerKey)?.let { return it }
+			}
+			return null
+		}
+		findLive()?.let { return it }
+		if (!p2p.isPinnedPortalNode(initialNode)) return null
+		val deadline = System.currentTimeMillis() + 5_000L
+		while (p2p.isPinnedPortalNode(initialNode) && System.currentTimeMillis() < deadline) {
+			try {
+				Thread.sleep(100)
+			} catch (_: InterruptedException) {
+				Thread.currentThread().interrupt()
+				return null
+			}
+			findLive()?.let { return it }
+		}
+		return null
+	}
+
 	fun createPortalPack(node: TCPNode? = null): TCPPack {
 		if (node == null) {
 			val selfClient = object : TCPPackClient {
@@ -296,28 +326,33 @@ class PortalManager(
 			}
 			return TCPPack(selfClient)
 		}
+		val initialHost = node.remoteAddress.address?.hostAddress ?: node.remoteAddress.hostString
+		val initialPort = node.remotePort
+		val initialPeerKey = p2p.getNodePeer(node)?.key
 		val remoteClient = object : TCPPackClient {
 			override fun listContent(): List<ContentMeta> {
-				if (!p2p.waitUntilNodeAuthenticated(node)) return emptyList()
+				val activeNode = resolvePortalNode(node, initialHost, initialPort, initialPeerKey) ?: return emptyList()
+				if (!p2p.waitUntilNodeAuthenticated(activeNode)) return emptyList()
 				return requestTracker.request(
-					node = node,
+					node = activeNode,
 					timeoutMs = 15_000L,
 					defaultValue = emptyList(),
-					onError = { e -> p2p.logNodeError(node, "Portal listContent timed out or failed: ${e.message}") }
+					onError = { e -> p2p.logNodeError(activeNode, "Portal listContent timed out or failed: ${e.message}") }
 				) { reqId ->
-					node.sendPriority(PortalListRequestMessage(reqId).serialize())
+					activeNode.sendPriority(PortalListRequestMessage(reqId).serialize())
 				}
 			}
 
 			override fun readChunk(path: String, pos: Long, maxLength: Int): ByteArray {
-				if (!p2p.waitUntilNodeAuthenticated(node)) return ByteArray(0)
+				val activeNode = resolvePortalNode(node, initialHost, initialPort, initialPeerKey) ?: return ByteArray(0)
+				if (!p2p.waitUntilNodeAuthenticated(activeNode)) return ByteArray(0)
 				return requestTracker.request(
-					node = node,
+					node = activeNode,
 					timeoutMs = 15_000L,
 					defaultValue = ByteArray(0),
-					onError = { e -> p2p.logNodeError(node, "Portal readChunk ($path @ $pos) timed out or failed: ${e.message}") }
+					onError = { e -> p2p.logNodeError(activeNode, "Portal readChunk ($path @ $pos) timed out or failed: ${e.message}") }
 				) { reqId ->
-					node.sendPriority(
+					activeNode.sendPriority(
 						PortalChunkRequestMessage(
 							requestId = reqId,
 							path = path,

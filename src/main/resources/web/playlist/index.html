@@ -1286,6 +1286,9 @@
 				padding: 5px 8px;
 				font-size: 0.74rem;
 			}
+			.download-btn span {
+				display: none;
+			}
 		}
 	</style>
 </head>
@@ -1406,6 +1409,12 @@
 				<div class="status-info">
 					<span id="counterStatus">0 / 0</span>
 					<span id="timerStatus"></span>
+					<button type="button" class="raw-btn download-btn" id="downloadBtn" title="Download (D)" aria-label="Download">
+						<svg viewBox="0 0 24 24">
+							<path d="M5 20h14v-2H5v2zm7-18v10.17l3.59-3.58L17 10l-5 5-5-5 1.41-1.41L11 12.17V2h1z"/>
+						</svg>
+						<span>Download</span>
+					</button>
 					<button type="button" class="raw-btn" id="rawBtn" title="View Raw (R)">
 						<svg viewBox="0 0 24 24">
 							<path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/>
@@ -2613,6 +2622,8 @@
 		document.getElementById('counterStatus').textContent = `${currentIndex + 1} / ${slideshowFiles.length}`;
 		const rawBtn = document.getElementById('rawBtn');
 		if (rawBtn) rawBtn.title = `View Raw: ${file.path} (R)`;
+		const downloadBtn = document.getElementById('downloadBtn');
+		if (downloadBtn) downloadBtn.title = `Download: ${file.path} (D)`;
 
 		const stage = document.getElementById('stage');
 		stage.innerHTML = '';
@@ -2795,6 +2806,17 @@
 		window.location.href = encodePathSegments(file.path);
 	}
 
+	function downloadCurrentItem() {
+		if (slideshowFiles.length === 0 || !slideshowFiles[currentIndex]) return;
+		const file = slideshowFiles[currentIndex];
+		const a = document.createElement('a');
+		a.href = encodePathSegments(file.path);
+		a.download = file.path.split('/').pop() || 'download';
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+	}
+
 	function onHostPause() {
 	}
 
@@ -2871,6 +2893,9 @@
 		} else if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey && !e.altKey) {
 			e.preventDefault();
 			viewRawCurrentItem();
+		} else if (e.code === 'KeyD' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			e.preventDefault();
+			downloadCurrentItem();
 		} else if (e.code === 'Escape') {
 			e.preventDefault();
 			goBackToDirectory();
@@ -2887,6 +2912,7 @@
 	document.getElementById('autoPlayToggle').onchange = onAutoPlayToggled;
 	document.getElementById('nextBtn').onclick = nextItem;
 	document.getElementById('prevBtn').onclick = prevItem;
+	document.getElementById('downloadBtn').onclick = downloadCurrentItem;
 	document.getElementById('rawBtn').onclick = viewRawCurrentItem;
 
 	document.getElementById('searchInput').addEventListener('input', () => {
