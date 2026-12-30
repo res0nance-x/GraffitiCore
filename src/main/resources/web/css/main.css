@@ -1445,7 +1445,9 @@ body.in-fullscreen-viewer {
 }
 
 body.in-fullscreen-viewer .container > header,
-body:has(#section-view-content.is-active) .container > header {
+body:has(#section-view-content.is-active) .container > header,
+body.in-fullscreen-viewer .update-banner,
+body:has(#section-view-content.is-active) .update-banner {
     display: none !important;
 }
 
@@ -1717,4 +1719,80 @@ body:has(#section-view-content.is-active) .container > header {
 .toggle-switch input:focus-visible + .toggle-switch-slider {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+}
+
+/* ── Update Banner ────────────────────────────────────────────────────────── */
+
+.update-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.75rem;
+    padding: 0.5rem 0.75rem;
+    margin: 0 0 0.5rem 0;
+    background: var(--quote-bg);
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    font-size: 0.88rem;
+    color: var(--primary);
+}
+
+.update-banner[hidden] {
+    display: none;
+}
+
+.update-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    min-width: 0;
+    flex: 1 1 180px;
+}
+
+.update-banner-text strong {
+    color: var(--accent);
+    font-weight: 600;
+}
+
+#update-banner-notes {
+    font-size: 0.8rem;
+    opacity: 0.85;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.update-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+}
+
+.update-banner-actions button {
+    padding: 0.3rem 0.65rem;
+    font-size: 0.82rem;
+}
+
+.update-banner-dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.25rem !important;
+    background: transparent;
+    border-color: transparent;
+    color: var(--primary);
+    opacity: 0.75;
+}
+
+.update-banner-dismiss:hover {
+    opacity: 1;
+    background: var(--background-hover);
+    border-color: transparent;
+    color: var(--primary);
+}
+
+.update-banner-dismiss .material-symbols-outlined {
+    font-size: 1.1rem;
 }

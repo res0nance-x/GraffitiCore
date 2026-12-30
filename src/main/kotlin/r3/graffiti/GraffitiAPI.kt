@@ -17,11 +17,14 @@ import r3.pke.*
 import r3.source.FileSink
 import r3.source.FileSource
 import r3.source.readString
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.URI
 import java.net.URLDecoder
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
@@ -161,6 +164,8 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 			"/api/command/cancel" -> cancelCommand(header)
 			"/api/transfer/status" -> transferStatus()
 			"/api/version" -> getVersion()
+			"/api/update-check" -> checkForUpdates(header)
+			"/api/update-dismiss" -> dismissUpdate(header, content)
 			"/api/open-url" -> openUrlApi(header, content)
 			else -> null
 		}
@@ -236,45 +241,266 @@ class GraffitiAPI(val p2p: GraffitiP2P, val sendToAll: (JSONObject) -> Unit) : C
 		return if (anyHandled) ok() else err("Failed to open URL")
 	}
 
-	// ── Version API ───────────────────────────────────────────────────────────
+	// ── Version & Update Check API ───────────────────────────────────────────
+	companion object {
+		private const val UPDATE_MANIFEST_URL = "https://www.res0nance.cc/graffiti/version.json"
+		private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
+		private const val UPDATE_TIMEOUT_MS = 5000
+		private const val UPDATE_MAX_BYTES = 64 * 1024
+		private const val SETTING_UPDATE_CHECK_ENABLED = "graffiti:update-check-enabled"
+		private const val SETTING_UPDATE_LAST_CHECK = "graffiti:update-last-check"
+		private const val SETTING_UPDATE_LAST_RESULT = "graffiti:update-last-result"
+		private const val SETTING_UPDATE_DISMISSED = "graffiti:update-dismissed-version"
+		private val ALLOWED_UPDATE_URL_PREFIXES = listOf(
+			"https://github.com/res0nance-x/",
+			"https://www.res0nance.cc/"
+		)
+	}
+
 	private val onGetVersionListeners = mutableListOf<() -> String>()
+	private val onGetPlatformListeners = mutableListOf<() -> String>()
 
 	fun addOnGetVersionListener(listener: () -> String) {
 		onGetVersionListeners.add(listener)
 	}
 
-	private fun getVersion(): Content {
-		var customVersion: String? = null
+	fun addOnGetPlatformListener(listener: () -> String) {
+		onGetPlatformListeners.add(listener)
+	}
+
+	private fun resolveVersion(): String {
 		for (listener in onGetVersionListeners) {
 			try {
 				val v = listener().takeIf { it.isNotBlank() }
-				if (v != null) {
-					customVersion = v
-					break
-				}
+				if (v != null) return v
 			} catch (e: Exception) {
 				log(e)
 			}
 		}
-		val ver = customVersion ?: run {
-			try {
-				val stream = GraffitiAPI::class.java.getResourceAsStream("/web/build-date.txt")
-				stream?.bufferedReader()?.use { it.readText().trim() }?.takeIf { it.isNotBlank() } ?: run {
-					val location = GraffitiAPI::class.java.protectionDomain?.codeSource?.location
-					if (location != null) {
-						val file = File(location.toURI())
-						if (file.exists()) {
-							java.time.Instant.ofEpochMilli(file.lastModified())
-								.atZone(java.time.ZoneId.systemDefault())
-								.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd:HH"))
-						} else "Unknown"
+		return try {
+			val stream = GraffitiAPI::class.java.getResourceAsStream("/web/build-date.txt")
+			stream?.bufferedReader()?.use { it.readText().trim() }?.takeIf { it.isNotBlank() } ?: run {
+				val location = GraffitiAPI::class.java.protectionDomain?.codeSource?.location
+				if (location != null) {
+					val file = File(location.toURI())
+					if (file.exists()) {
+						java.time.Instant.ofEpochMilli(file.lastModified())
+							.atZone(java.time.ZoneId.systemDefault())
+							.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd:HH"))
 					} else "Unknown"
-				}
-			} catch (_: Exception) {
-				"Unknown"
+				} else "Unknown"
+			}
+		} catch (_: Exception) {
+			"Unknown"
+		}
+	}
+
+	private fun resolvePlatform(): String {
+		for (listener in onGetPlatformListeners) {
+			try {
+				val p = listener().trim().lowercase(Locale.ROOT)
+				if (p == "android" || p == "pc") return p
+			} catch (e: Exception) {
+				log(e)
 			}
 		}
-		return ok { put("version", ver) }
+		return "pc"
+	}
+
+	private fun formatVersionTag(buildDate: String): String {
+		val trimmed = buildDate.trim()
+		if (trimmed.isEmpty() || trimmed.equals("Unknown", ignoreCase = true)) return "Unknown"
+		if (trimmed.startsWith("v", ignoreCase = true)) return trimmed
+		return "v" + trimmed.replace('-', '.').replace(':', '.')
+	}
+
+	private fun versionDigits(value: String): Long? {
+		val digits = value.filter { it.isDigit() }
+		return if (digits.length >= 8) digits.toLongOrNull() else null
+	}
+
+	private fun sanitizeUpdateUrl(raw: String): String {
+		val trimmed = raw.trim()
+		if (trimmed.isEmpty()) return ""
+		return if (ALLOWED_UPDATE_URL_PREFIXES.any { trimmed.startsWith(it, ignoreCase = true) }) trimmed else ""
+	}
+
+	private fun getVersion(): Content {
+		return ok { put("version", resolveVersion()) }
+	}
+
+	private fun fetchUpdateManifest(platform: String, currentVersion: String): JSONObject {
+		val conn = (URI(UPDATE_MANIFEST_URL).toURL().openConnection() as HttpURLConnection).apply {
+			requestMethod = "GET"
+			connectTimeout = UPDATE_TIMEOUT_MS
+			readTimeout = UPDATE_TIMEOUT_MS
+			instanceFollowRedirects = true
+			setRequestProperty("Accept", "application/json")
+			setRequestProperty("User-Agent", "Graffiti/$platform ($currentVersion)")
+		}
+		try {
+			val code = conn.responseCode
+			if (code !in 200..299) {
+				throw IllegalStateException("HTTP $code")
+			}
+			val finalUrl = conn.url.toString()
+			if (!finalUrl.startsWith("https://", ignoreCase = true)) {
+				throw IllegalStateException("Unexpected non-HTTPS redirect")
+			}
+			val body = conn.inputStream.use { input ->
+				val out = ByteArrayOutputStream()
+				val buf = ByteArray(4096)
+				while (true) {
+					val n = input.read(buf)
+					if (n < 0) break
+					if (out.size() + n > UPDATE_MAX_BYTES) {
+						throw IllegalStateException("Update manifest too large")
+					}
+					out.write(buf, 0, n)
+				}
+				out.toString("UTF-8")
+			}
+			return JSONObject(body)
+		} finally {
+			conn.disconnect()
+		}
+	}
+
+	private fun buildUpdateCheckResponse(
+		platform: String,
+		currentVersion: String,
+		enabled: Boolean,
+		checked: Boolean,
+		checkedAt: Long,
+		info: JSONObject?,
+		errorMessage: String? = null
+	): Content {
+		val currentTag = formatVersionTag(currentVersion)
+		val currentDigits = versionDigits(currentVersion)
+		val dismissedVersion = loadSetting(SETTING_UPDATE_DISMISSED)
+
+		val latestBuildDate = info?.optString("buildDate", "")?.trim().orEmpty()
+		val latestVersionOverride = info?.optString("version", "")?.trim().orEmpty()
+		val latestTag = when {
+			latestVersionOverride.isNotEmpty() -> latestVersionOverride
+			latestBuildDate.isNotEmpty() -> formatVersionTag(latestBuildDate)
+			else -> ""
+		}
+		val latestDigits = versionDigits(latestBuildDate)
+		val updateAvailable = currentDigits != null && latestDigits != null && latestDigits > currentDigits
+		val dismissed = updateAvailable &&
+			dismissedVersion.isNotEmpty() &&
+			dismissedVersion == latestBuildDate
+
+		val releaseUrl = sanitizeUpdateUrl(info?.optString("url", "").orEmpty())
+		val downloadUrl = sanitizeUpdateUrl(info?.optString("downloadUrl", "").orEmpty())
+		val notes = info?.optString("notes", "")?.trim().orEmpty()
+
+		return ok {
+			put("enabled", enabled)
+			put("checked", checked)
+			put("platform", platform)
+			put("currentVersion", currentVersion)
+			put("currentTag", currentTag)
+			put("updateAvailable", updateAvailable)
+			put("dismissed", dismissed)
+			if (checkedAt > 0L) put("checkedAt", checkedAt)
+			if (latestBuildDate.isNotEmpty()) put("latestBuildDate", latestBuildDate)
+			if (latestTag.isNotEmpty()) put("latestTag", latestTag)
+			if (releaseUrl.isNotEmpty()) put("url", releaseUrl)
+			if (downloadUrl.isNotEmpty()) put("downloadUrl", downloadUrl)
+			if (notes.isNotEmpty()) put("notes", notes)
+			if (!errorMessage.isNullOrBlank()) put("error", errorMessage)
+		}
+	}
+
+	private fun checkForUpdates(header: JSONObject): Content {
+		val force = header.optBoolean("force", false)
+		val enabled = loadSetting(SETTING_UPDATE_CHECK_ENABLED) != "false"
+		val platform = resolvePlatform()
+		val currentVersion = resolveVersion()
+		val lastCheckMs = loadSetting(SETTING_UPDATE_LAST_CHECK).toLongOrNull() ?: 0L
+		val cachedInfo = loadSetting(SETTING_UPDATE_LAST_RESULT).takeIf { it.isNotBlank() }?.let {
+			try {
+				JSONObject(it)
+			} catch (_: Exception) {
+				null
+			}
+		}
+
+		if (!enabled && !force) {
+			return buildUpdateCheckResponse(
+				platform = platform,
+				currentVersion = currentVersion,
+				enabled = false,
+				checked = false,
+				checkedAt = lastCheckMs,
+				info = null
+			)
+		}
+
+		val now = System.currentTimeMillis()
+		if (!force && lastCheckMs > 0L && (now - lastCheckMs) < UPDATE_CHECK_INTERVAL_MS && cachedInfo != null) {
+			return buildUpdateCheckResponse(
+				platform = platform,
+				currentVersion = currentVersion,
+				enabled = enabled,
+				checked = true,
+				checkedAt = lastCheckMs,
+				info = cachedInfo
+			)
+		}
+
+		return try {
+			val manifest = fetchUpdateManifest(platform, currentVersion)
+			val info = manifest.optJSONObject(platform)
+				?: return buildUpdateCheckResponse(
+					platform = platform,
+					currentVersion = currentVersion,
+					enabled = enabled,
+					checked = false,
+					checkedAt = lastCheckMs,
+					info = null,
+					errorMessage = "No release entry found for $platform"
+				)
+			saveSetting(SETTING_UPDATE_LAST_CHECK, now.toString())
+			saveSetting(SETTING_UPDATE_LAST_RESULT, info.toString())
+			buildUpdateCheckResponse(
+				platform = platform,
+				currentVersion = currentVersion,
+				enabled = enabled,
+				checked = true,
+				checkedAt = now,
+				info = info
+			)
+		} catch (e: Exception) {
+			buildUpdateCheckResponse(
+				platform = platform,
+				currentVersion = currentVersion,
+				enabled = enabled,
+				checked = false,
+				checkedAt = lastCheckMs,
+				info = cachedInfo,
+				errorMessage = e.message ?: "Unable to check for updates"
+			)
+		}
+	}
+
+	private fun dismissUpdate(header: JSONObject, content: Content?): Content {
+		val bodyParams = content?.let {
+			try {
+				JSONObject(it.readString())
+			} catch (_: Exception) {
+				null
+			}
+		}
+		val params = bodyParams ?: header.optJSONObject("param")
+		val buildDate = (params?.optString("buildDate") ?: header.optString("buildDate", "")).trim()
+		if (buildDate.isEmpty()) {
+			return err("Missing 'buildDate' parameter")
+		}
+		saveSetting(SETTING_UPDATE_DISMISSED, buildDate)
+		return ok()
 	}
 
 	// ── Pack & Portal Viewing API ─────────────────────────────────────────────

@@ -209,6 +209,23 @@ export interface GetVersionResponse extends ApiOk {
    version: string;
 }
 
+export interface UpdateCheckResponse extends ApiOk {
+   enabled: boolean;
+   checked: boolean;
+   platform: string;
+   currentVersion: string;
+   currentTag: string;
+   updateAvailable: boolean;
+   dismissed: boolean;
+   checkedAt?: number;
+   latestBuildDate?: string;
+   latestTag?: string;
+   url?: string;
+   downloadUrl?: string;
+   notes?: string;
+   error?: string;
+}
+
 export interface CreatePackBeginResponse extends ApiOk {
    sessionId: string;
 }
@@ -716,7 +733,7 @@ export const graffiti = {
       return get('/api/pack/close', { sessionId });
    },
 
-   // ── Version ─────────────────────────────────────────────────────────────
+   // ── Version & Updates ───────────────────────────────────────────────────
    async getVersion(): Promise<string> {
       try {
          const res = await get<GetVersionResponse>('/api/version');
@@ -724,6 +741,14 @@ export const graffiti = {
       } catch (_) {
          return 'Unknown';
       }
+   },
+
+   checkForUpdates(force = false): Promise<UpdateCheckResponse> {
+      return get<UpdateCheckResponse>('/api/update-check', force ? { force: 'true' } : {});
+   },
+
+   dismissUpdate(buildDate: string): Promise<ApiOk> {
+      return postJson<ApiOk>('/api/update-dismiss', { buildDate });
    },
 
    // ── External URL ────────────────────────────────────────────────────────

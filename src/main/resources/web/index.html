@@ -27,10 +27,24 @@
 							title="Manage Identities & Peer Public Keys"><span class="material-symbols-outlined">person</span>
 							ID</a></li>
 					<li><a class="app-nav-link" data-section="section-settings" href="#" title="Settings & Help"><span
-								class="material-symbols-outlined">settings</span></a></li>
+								class="material-symbols-outlined">settings</span><span class="nav-indicator-dot" id="nav-settings-indicator" title="Update available"></span></a></li>
 				</ul>
 			</nav>
 		</header>
+
+		<div aria-live="polite" class="update-banner" hidden id="update-banner" role="status">
+			<div class="update-banner-text">
+				<strong id="update-banner-title">Update available</strong>
+				<span hidden id="update-banner-notes"></span>
+			</div>
+			<div class="update-banner-actions">
+				<button id="btn-update-banner-download" type="button">Download</button>
+				<button class="update-banner-link-btn" hidden id="btn-update-banner-releases" type="button">Notes</button>
+				<button aria-label="Dismiss update notification" class="update-banner-dismiss" id="btn-update-banner-dismiss" title="Dismiss until next update" type="button">
+					<span class="material-symbols-outlined">close</span>
+				</button>
+			</div>
+		</div>
 
 		<!-- ══════════════════════════════════════════════════════════════════════════
 Network
@@ -393,9 +407,24 @@ Settings
 				<!-- ── About ────────────────────────────────────────────── -->
 				<section class="net-card">
 					<h3>About</h3>
-					<div style="display:flex; justify-content:space-between; align-items:center; font-size:0.88rem;">
+					<div style="display:flex; justify-content:space-between; align-items:center; font-size:0.88rem; margin-bottom:0.75rem;">
 						<span style="opacity:0.8;">Build Date</span>
 						<span id="settings-app-version" style="font-weight:600;">Loading…</span>
+					</div>
+					<label class="settings-switch-row" for="settings-update-check-enabled" style="margin-bottom:0.75rem;">
+						<span class="settings-switch-label">Check for updates automatically</span>
+						<span class="toggle-switch">
+							<input checked id="settings-update-check-enabled" type="checkbox" role="switch">
+							<span class="toggle-switch-slider"></span>
+						</span>
+					</label>
+					<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.5rem;">
+						<span id="settings-update-status" style="font-size:0.85rem; opacity:0.8;"></span>
+						<div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
+							<button hidden id="btn-settings-update-download" type="button">Download</button>
+							<button hidden id="btn-settings-update-releases" type="button">Release Notes</button>
+							<button id="btn-settings-check-updates" type="button">Check for updates</button>
+						</div>
 					</div>
 				</section>
 			</main>
