@@ -95,8 +95,7 @@ class P2PVerificationAndWhitelistTest {
 
 	@Test
 	fun testPeerMessagesSerialization() {
-		val seed = "test-seed-messages".toByteArray().hash256()
-		val iden = Identity(seed)
+		val iden = Identity()
 		val peer = iden.asPeer()
 
 		// Test PeerRequestMessage

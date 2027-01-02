@@ -311,8 +311,16 @@ class GraffitiP2P(
 		cleanTempFiles(maxAgeMs = 0L)
 		val serverIdenFile = File(graffitiDir, "serverIdentity")
 		serverIdentity = if (serverIdenFile.exists()) {
-			storageCrypto.decrypt(serverIdenFile.readBytes()).toDataInputStream().use { Identity.read(it) }
-				.also { log("Loaded server identity: ${it.key.name}") }
+			val plain = storageCrypto.decrypt(serverIdenFile.readBytes())
+			if (plain.size == 133 && plain[0] == P521_ALGO_ID) {
+				Identity().also { iden ->
+					serverIdenFile.writeBytes(storageCrypto.encrypt(iden.serialize()))
+					log("Server identity used outdated format; created new server identity: ${iden.key.name}")
+				}
+			} else {
+				plain.toDataInputStream().use { Identity.read(it) }
+					.also { log("Loaded server identity: ${it.key.name}") }
+			}
 		} else {
 			Identity().also { iden ->
 				serverIdenFile.writeBytes(storageCrypto.encrypt(iden.serialize()))
@@ -2667,8 +2675,7 @@ class GraffitiP2P(
 	private fun getOrCreateHandshakeState(node: TCPNode): HandshakeState {
 		return nodeHandshakeMap.computeIfAbsent(node) {
 			val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }
-			val ephSecret = randomCurveScalar()
-			val ephPublic = scalarMultiplyG(ephSecret)
+			val (ephSecret, ephPublic) = generateEcKeyPair()
 			HandshakeState(nonce, ephSecret, ephPublic)
 		}
 	}
